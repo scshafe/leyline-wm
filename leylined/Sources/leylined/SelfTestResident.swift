@@ -62,6 +62,7 @@ func runResidentShellSelfTest(_ args: [String]) -> Int32 {
     var test = SelfTest()
     runResidentControlsChecks(home: SelfTestFixtures.repositoryRoot(arguments: args), test: &test)
     runResidentSettingsChecks(test: &test)
+    runLifecycleRecoveryChecks(home: SelfTestFixtures.repositoryRoot(arguments: args), test: &test)
     return test.finish("shell")
 }
 
@@ -516,6 +517,47 @@ private func runResidentControlsChecks(home: String, test: inout SelfTest) {
         "observation": .object(["world_complete": .bool(false), "world_failure_code": .string("ax_untrusted")])]))
     test.check(untrusted.unavailableReason == "ax_untrusted" && untrusted.currentTarget == nil,
         "resident/initial-untrusted-startup-projects-permission-failure-before-space-reason")
+    // Live 2026-12-08: parked on `world_incomplete` while the observation claimed a
+    // complete world; the row read "Action unavailable". It names the display now.
+    var unframed = ResidentControlsState()
+    unframed.receive(revision: 1, world: .object(["resident_status": .string("Recovery needed"),
+        "resident_unavailable_reason": .string("world_incomplete"),
+        "observation": .object(["world_complete": .bool(true)]),
+        "topology": .array([.object(["display_id": .string("EXTERNAL"), "usable_frame_known": .bool(false)])])]))
+    var waiting = ResidentControlsState()
+    waiting.receive(revision: 1, world: .object(["resident_status": .string("Starting"),
+        "observation": .object(["world_complete": .bool(true)]),
+        "topology": .array([.object(["display_id": .string("EXTERNAL"), "usable_frame_known": .bool(false)])])]))
+    test.check(unframed.unavailableReason == "display_usable_frame_unknown:display=EXTERNAL"
+        && waiting.unavailableReason == unframed.unavailableReason
+        && ResidentControlsState.humanReason(unframed.unavailableReason ?? "") == "Display information unavailable"
+        && ResidentControlsState.humanReason("world_display_topology_unavailable") == "Display information unavailable"
+        && ResidentControlsState.humanReason("independent_current_display_space_unavailable") == "Space unavailable"
+        && ResidentControlsState.humanReason("world_incomplete") == "Window information unavailable"
+        && ResidentControlsState.humanReason("world_visible_window_set_incomplete:id=1,pid=2") == "Window information unavailable"
+        && ResidentControlsState.humanReason("ax_untrusted") == "Accessibility permission needed",
+        "resident/an-incomplete-world-status-names-the-display-or-window-cause")
+    // A start that waits publishes the reason its last attempt ended with. If the
+    // world has gone incomplete since, the row names that instead; and a running
+    // resident whose layout pass is still owed says so after other results arrive.
+    var waitingStale = ResidentControlsState()
+    waitingStale.receive(revision: 1, world: .object(["resident_status": .string("Starting"), "resident_starting": .bool(true),
+        "resident_unavailable_reason": .string("invalidated_app_activated"),
+        "observation": .object(["world_complete": .bool(true)]),
+        "topology": .array([.object(["display_id": .string("EXTERNAL"), "usable_frame_known": .bool(false)])])]))
+    var waitingComplete = ResidentControlsState()
+    waitingComplete.receive(revision: 1, world: .object(["resident_status": .string("Starting"), "resident_starting": .bool(true),
+        "resident_unavailable_reason": .string("invalidated_app_activated"),
+        "observation": .object(["world_complete": .bool(true)])]))
+    var owed = ResidentControlsState()
+    owed.receive(revision: 1, world: .object(["resident_status": .string("Running"), "resident_running": .bool(true),
+        "observation": .object(["world_complete": .bool(true)]),
+        "last_result": .object(["status": .string("accepted"), "action_id": .string("nav.focus.east")]),
+        "layout_unsettled": .object(["reason": .string("evidence_timeout"), "request_id": .string("r")])]))
+    test.check(waitingStale.unavailableReason == "display_usable_frame_unknown:display=EXTERNAL"
+        && waitingComplete.unavailableReason == "invalidated_app_activated" && waitingComplete.status == "Starting"
+        && owed.unavailableReason == "evidence_timeout" && owed.status == "Running",
+        "resident/a-waiting-start-and-an-owed-layout-pass-each-show-their-live-cause")
     for (scene, expected) in [("space_a_on", ResidentStatusIconState.on), ("space_b_off", .off),
                               ("stopped", .off), ("unknown_space", .error), ("space_a_error", .error),
                               ("space_a_off_with_error", .off), ("requested_on_parked", .error),
@@ -540,6 +582,34 @@ private func runResidentControlsChecks(home: String, test: inout SelfTest) {
     test.check(Set(members.windowEntries.map(\.windowID)) == Set([11, 12, 13])
         && members.windowEntries.first(where: { $0.windowID == 12 })?.obscured == true,
         "resident/windows-menu-includes-every-eligible-nested-and-obscured-managed-member")
+    // A window the layout gave up on is named in the menu and is not a member row.
+    var untiled = ResidentControlsState()
+    var asideWorld = worlds["space_a_windows"]!.objectValue ?? [:]
+    let asideRows = (asideWorld["windows"]?.arrayValue ?? []).map { window -> JSONValue in
+        guard window.at(path: "window_id")?.intValue == 11 else { return window }
+        var row = window.objectValue ?? [:]
+        row["eligible"] = .bool(false); row["managed"] = .bool(false); row["set_aside"] = .string("targeted_evidence_timeout")
+        row["app"] = .string("Simulator"); row["title"] = .string("iPhone")
+        return .object(row)
+    }
+    asideWorld["windows"] = .array(asideRows)
+    untiled.receive(revision: 10, world: .object(asideWorld))
+    test.check(members.setAsideSummary == nil && untiled.setAsideSummary == "Not tiled: Simulator — iPhone"
+        && !untiled.windowEntries.contains { $0.windowID == 11 } && untiled.windowEntries.count == 2,
+        "resident/a-window-set-aside-is-named-in-the-menu-and-leaves-the-windows-list")
+    var unread = ResidentControlsState()
+    var unreadWorld = worlds["space_a_windows"]!.objectValue ?? [:]
+    var unreadObservation = unreadWorld["observation"]?.objectValue ?? [:]
+    unreadObservation["unreadable_windows"] = .array([.object(["window_id": .int(900), "pid": .int(77), "app": .string("Browser"),
+        "reason": .string("world_visible_window_set_incomplete")])])
+    unreadWorld["observation"] = .object(unreadObservation)
+    unread.receive(revision: 10, world: .object(unreadWorld))
+    let one = unread.setAsideSummary
+    unreadWorld["windows"] = .array(asideRows)
+    unread.receive(revision: 11, world: .object(unreadWorld))
+    test.check(one == "Not tiled: Browser (not readable)" && unread.setAsideSummary == "Not tiled: 2 windows"
+        && unread.windowEntries.count == 2,
+        "resident/a-window-that-cannot-be-read-is-named-in-the-menu")
     members.menuWillOpen()
     members.receive(revision: 11, world: worlds["focus_b_while_menu_a"]!)
     let chosen = members.selectionAction(windowID: 12)

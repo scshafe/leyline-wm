@@ -10,7 +10,7 @@ enum WorldEvent {
     /// identity and inventory). The same observations are the only complete
     /// baselines the startup seed gate accepts.
     static let sweep: Set<String> = [
-        "world_seed", "space_changed", "window_space_changed", "topology_changed",
+        "world_seed", "application_visibility_changed", "space_changed", "window_space_changed", "topology_changed",
         "wake_recovery", "trust_changed", "explicit_recovery", "application_launch_recovery",
     ]
 
@@ -19,8 +19,8 @@ enum WorldEvent {
 
     /// Observations that schedule a world reconcile by themselves.
     static let reconcileTriggers: Set<String> = [
-        "world_seed", "space_changed", "window_space_changed", "space_activation_changed",
-        "topology_changed", "wake_recovery", "explicit_recovery", "app_terminated",
+        "world_seed", "application_visibility_changed", "space_changed", "window_space_changed", "space_activation_changed",
+        "topology_changed", "wake_recovery", "explicit_recovery", "app_terminated", "window_set_aside",
     ]
 
     /// Complete baselines followed by a validation-only cache audit.
@@ -45,6 +45,15 @@ enum WorldEvent {
     /// control, trust loss and observer degradation.
     static let hardInvalidating: Set<String> = spaceOrLifetimeFence.union([
         "global_stop", "global_restart", "trust_changed", "ax_observer_degraded", "ax_world_observer_degraded",
+    ])
+
+    /// Worlds the desktop itself produced. `explicit_recovery` is absent on purpose:
+    /// it is the resident's own re-read, and it must not restart the wait that asked
+    /// for it. Window lifecycle notifications count as external as well. Setting a
+    /// window aside changes what a layout pass will ask for, so a waiting start reads
+    /// again at once instead of at the end of a wait grown while the window refused.
+    static let external: Set<String> = sweep.subtracting(["explicit_recovery"]).union([
+        "app_activated", "app_terminated", "space_activation_changed", "session_unlocked", "window_set_aside",
     ])
 
     /// Lifecycle control retires the observation epoch.

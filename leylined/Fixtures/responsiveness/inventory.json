@@ -1229,16 +1229,28 @@
       "source": "leylined/Sources/leylined/ResidentMaintenance.swift"
     },
     {
-      "id": "ax_transient_recovery",
-      "purpose": "one_bounded_external_fault_recovery",
-      "owner": "canonical_observer",
+      "id": "unsettled_retry",
+      "purpose": "fresh_read_while_unsettled_including_display_settle",
+      "owner": "resident",
       "deadline_ms": 100,
+      "urgent_cap_ms": 5000,
+      "layout_cap_ms": 60000,
       "recurring": false,
       "interaction_poll": false,
       "idle_cost": 0,
-      "cost": "one_generation_session_epoch_bound_fresh_baseline_after_cannot_complete_no_self_rearm",
-      "status": "implemented_on_external_fault_one_shot",
-      "source": "leylined/Sources/leylined/ProjectionTransientRecovery.swift"
+      "cost": "single_baseline_after_wait_only_while_unsettled",
+      "source": "leylined/Sources/leylined/ResidentUnsettledRetry.swift"
+    },
+    {
+      "id": "lost_event_check",
+      "purpose": "window_membership_comparison",
+      "owner": "observation",
+      "deadline_ms": 350,
+      "recurring": false,
+      "interaction_poll": false,
+      "idle_cost": 0,
+      "cost": "one_window_server_read_after_activity",
+      "source": "leylined/Sources/leylined/ProjectionRecovery.swift"
     },
     {
       "id": "ax_settled_handle_repair",

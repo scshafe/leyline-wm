@@ -35,6 +35,9 @@ enum ResidentSpacePartitions {
         let arrangement: JSONValue
         let partitions: JSONObject
         let priorVisible: JSONValue?
+        // A temporary layout while an owner cannot be read must not overwrite its
+        // saved split. Hold one original per Space, never a chain of snapshots.
+        var isolatedCheckpoints: JSONObject = [:]
         var visible: JSONValue {
             .object(JSONObject(unordered: Dictionary(uniqueKeysWithValues: contexts.map {
                 (String($0.displayID), $0.visibleValue)
@@ -60,12 +63,14 @@ enum ResidentSpacePartitions {
                     guard let fingerprint = identityByID[String(id)] else { return nil }
                     identities[String(id)] = fingerprint
                 }
-                entries[context.partitionKey] = .object([
+                var entry: JSONObject = [
                     "display_id": .int(context.displayID), "space_uuid": .string(context.uuid),
                     "space_key": .string(context.spaceKey), "observer_epoch": .string(epoch),
                     "display_geometry": ResidentSpacePartitions.displayGeometry(topology, context.displayID),
                     "arrangement": part, "window_identities": .object(identities),
-                ])
+                ]
+                entry["isolated_checkpoint"] = isolatedCheckpoints[context.partitionKey]
+                entries[context.partitionKey] = .object(entry)
             }
             return .object(["schema": .string("leyline/resident-space-partitions/v1"),
                 "visible": visible, "partitions": .object(entries)])
@@ -129,7 +134,7 @@ enum ResidentSpacePartitions {
     /// Prepare a composite of enabled visible actual Spaces. Reconcile validates cached lifetimes
     /// before pruning/adopting; commands require an already reconciled, identical membership context.
     static func prepare(state: JSONValue, world: JSONValue, topology: JSONValue,
-                        observed: [JSONValue], reconcile: Bool) -> Result<Prepared, Failure> {
+                        observed: [JSONValue], reconcile: Bool, minimums: JSONValue = .object([:])) -> Result<Prepared, Failure> {
         func refused(_ reason: String) -> Result<Prepared, Failure> { .failure(Failure(reason: reason)) }
         let live: ObservedContexts
         switch observedContexts(world: world, topology: topology, observed: observed) {
@@ -146,11 +151,33 @@ enum ResidentSpacePartitions {
         }
         let partitions = cache?.at(path: "partitions")?.objectValue ?? [:]
         let priorVisible = cache?.at(path: "visible")
+        let missingWindows = Set((world.at(path: "observation.isolated_window_ids")?.arrayValue ?? []).compactMap(\.intValue))
+        let missingOwners = Set((world.at(path: "observation.isolated_pids")?.arrayValue ?? []).compactMap(\.intValue))
+        var isolated: JSONObject = [:]
         var ready: [JSONValue] = []
         for context in contexts where context.enabled {
             let windows = observedByDisplay[context.displayID] ?? []
             let subset = subsetTopology(topology, displayID: context.displayID)
-            let cached = partitions[context.partitionKey]
+            var cached = partitions[context.partitionKey]
+            if let current = cached {
+                let original = current.at(path: "isolated_checkpoint") ?? current
+                guard original.at(path: "isolated_checkpoint") == nil,
+                      let originalIdentities = original.at(path: "window_identities")?.objectValue else {
+                    return refused("space_partition_checkpoint_invalid")
+                }
+                let missing = originalIdentities.contains { key, identity in
+                    Int64(key).map(missingWindows.contains) == true
+                        || identity.at(path: "pid")?.intValue.map(missingOwners.contains) == true
+                }
+                if missing {
+                    isolated[context.partitionKey] = original
+                } else if current.at(path: "isolated_checkpoint") != nil {
+                    // A restored partition goes through the ordinary geometry, epoch
+                    // and lifetime checks. A command cannot act on it before reconcile.
+                    guard reconcile else { return refused("space_partitions_require_reconcile") }
+                    cached = original
+                }
+            }
             if let cached {
                 guard cached.at(path: "display_id")?.intValue == context.displayID,
                       cached.at(path: "space_uuid")?.stringValue == context.uuid,
@@ -173,6 +200,11 @@ enum ResidentSpacePartitions {
             } else { validationTopology = subset }
             guard Arrangement.allocationValid(base, topo: validationTopology) else { return refused("space_partition_shape_unsupported") }
             if !sameEpoch || !sameGeometry { base = ResidentPlanner.emptyArrangement }
+            // Clear stale floors before settle can collapse a parcel. Use the full topology's
+            // cap just as the planner does when stamping its final composite.
+            if reconcile {
+                base = Minsize.stampMinSizesArr(arr: base, store: minimums, observed: windows, topo: topology)
+            }
             let identities = cached?.at(path: "window_identities")?.objectValue ?? [:]
             // A world re-observation renews every lifetime at once. Reconcile keeps
             // the tile of a window whose owner and ID are unchanged and whose frame
@@ -218,7 +250,8 @@ enum ResidentSpacePartitions {
             return refused("space_partition_conservation_failed")
         }
         let prepared = Prepared(contexts: contexts, topology: topology, epoch: epoch, observed: observed,
-            arrangement: combined, partitions: partitions, priorVisible: priorVisible)
+            arrangement: combined, partitions: partitions, priorVisible: priorVisible,
+            isolatedCheckpoints: isolated)
         if !reconcile && prepared.contextChanged { return refused("space_partitions_require_reconcile") }
         return .success(prepared)
     }

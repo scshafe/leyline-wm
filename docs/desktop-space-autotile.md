@@ -31,17 +31,22 @@ window-cohort overlap cannot supply durable identity. Incomplete data, ambiguous
 membership, unsupported system Spaces and unavailable bridge capabilities refuse
 observation rather than guessing. Failed AX reads do not prove ineligibility.
 
-Every visible normal-layer window must be classified before the world is complete.
-A window its application's Accessibility window list omits is outside that
-requirement in two positively proven cases only: every Space it occupies is a
-non-desktop Space, or the window server reports it attached to a window of the same
-application that the same read classified (a child panel or sheet, which moves with
-its parent). An unknown, foreign or unclassified parent keeps the window required.
+A named window or owner that cannot be read can sit out while the rest
+of a verified desktop tiles. Its original partition remains available for
+identity-checked restoration. The observer also excludes proven child panels
+and windows confined to non-desktop Spaces. An unscoped inventory failure
+still requires a fresh read.
 
-Process startup and every Start, Restart or reset share one wait. While
-Accessibility trust, a complete world or a visible desktop Space is missing, the
-resident stays *Starting* with observation on, and the next complete sweep runs the
-baseline reconcile again. Any other failed baseline parks *Recovery needed*.
+Process startup and every Start, Restart or reset share one wait. A baseline
+reconcile that does not verify readiness leaves the resident *Starting* with
+observation on and its reason published, and the next complete sweep runs the
+reconcile again. While it waits, the resident reads the desktop again by itself:
+after 100 ms, then at doubling waits up to 5 seconds, for as long as it takes. A
+running resident whose layout pass ended without a verified layout does the same,
+up to one minute between reads. Only
+a cause the operator must clear parks *Recovery needed*: saved state that cannot be
+read or written, invalid settings, or missing Accessibility or Input Monitoring permissions. See
+[convergence and recovery](contracts/convergence-and-recovery.md).
 
 The partition owner requires complete world and current lifetime/UUID/display
 membership. A partial world cannot prune a partition as empty. A switch into an

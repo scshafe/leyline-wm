@@ -1,5 +1,31 @@
 # Release notes
 
+## 1.1.0
+
+### Recovery after login, wake and desktop changes
+
+- Leyline reads display geometry again on wake and restart. When a start cannot
+  verify a layout, it keeps observing and retries. Display and Space changes
+  get a second read to check that the desktop has settled.
+- When Leyline can identify an unavailable application, window or display, it
+  works on the rest of the desktop and preserves the affected layout. The menu
+  names windows left untiled. Restart retries windows that refused their frames.
+- Hidden Spaces retain pending work until they are visible and enabled again.
+  Hiding or showing an application updates membership. A window-server check
+  after activity can catch a missed notification.
+- Granting missing permissions or restoring a valid, writable journal can
+  resume management automatically. Stop remains in effect until you start again.
+- Local recovery records survive a restart. See [diagnostics](troubleshooting.md#diagnostics-and-reports)
+  for their location and contents.
+- Fixed a startup race that could leave the keyboard tap off, a stale minimum
+  size that could collapse a split for one layout pass, and an empty minimum
+  size that could make an unchanged restored layout look changed.
+
+Recovery still waits when no safe layout can be established. Full verification
+of physical keyboard input, wake timing and live Intel use remains outstanding.
+The universal download is ad-hoc signed and unnotarized. macOS may require
+renewing Accessibility and Input Monitoring after updating.
+
 ## 1.0.10
 
 Changes since 1.0.9:

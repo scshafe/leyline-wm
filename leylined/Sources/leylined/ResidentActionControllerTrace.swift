@@ -14,8 +14,11 @@ extension ResidentActionController {
     /// Why the world was or was not complete when a decision used it: the planner
     /// and the effector gate on these same facts, so a `world_incomplete` refusal
     /// names its cause. `persistence_available` also gates effect completeness.
+    /// `world_complete` is the shared definition, not the observation's bare flag;
+    /// `world_incomplete_cause` names the condition that made it false.
     static func observationTraceFields(_ world: JSONValue) -> JSONObject {
-        ["world_complete": world.at(path: "observation.world_complete") ?? .null,
+        ["world_complete": world.worldComplete.map(JSONValue.bool) ?? .null,
+         "world_incomplete_cause": world.worldIncompleteCause.map(JSONValue.string) ?? .null,
          "world_failure_code": world.at(path: "observation.world_failure_code") ?? .null,
          "observation_failure_code": world.at(path: "observation.failure_code") ?? .null,
          "persistence_available": world.at(path: "persistence_available") ?? .null]

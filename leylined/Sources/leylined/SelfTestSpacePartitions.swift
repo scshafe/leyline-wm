@@ -61,6 +61,18 @@ func runSpacePartitionsSelfTest() -> Int32 {
     let scenarios = value.at(path: "scenarios")?.arrayValue?.compactMap(\.stringValue) ?? []
     test.check(scenarios.count == 14 && Set(scenarios).count == 14
         && value.at(path: "spaces")?.objectValue?.count == 5, "space-partitions/nonempty-independent-fourteen-scenario-fixture")
+    test.check(ResidentActionController.layoutUnsettledReason(status: .noop, reason: "superseded_pending") == "superseded_pending",
+        "space-partitions/superseded-pass-cannot-verify-a-layout")
+    let pendingA = ResidentLayoutPass(spaces: [fixture.key("A1")], requestID: "a", reason: "write_failed").updating(nil)
+    let pendingAB = ResidentLayoutPass(spaces: [fixture.key("B1")], requestID: "b", reason: "read_failed").updating(pendingA)
+    let remaining = ResidentLayoutPass(spaces: [fixture.key("B1")], requestID: "ok", reason: nil).updating(pendingAB)
+    func pendingReason(_ world: JSONValue) -> String? {
+        ResidentActionController.pendingLayoutReason(.object(world.objectValue!.merging(["layout_unsettled": remaining])))
+    }
+    test.check(pendingReason(fixture.world()) == "write_failed"
+        && pendingReason(fixture.world(["A2", "B1"])) == nil && pendingReason(fixture.world(enabled: ["A1": false])) == nil
+        && ResidentLayoutPass(spaces: [fixture.key("A1")], requestID: "ok", reason: nil).updating(remaining) == .null,
+        "space-partitions/a-verified-pass-only-clears-its-own-Spaces-and-dormant-work-waits")
     var state: JSONValue = .object([:])
     func reconcile(_ world: JSONValue) -> ResidentPlan {
         let plan = ResidentPlanner.plan(actionID: "world.reconcile", state: state, world: world)
@@ -102,6 +114,24 @@ func runSpacePartitionsSelfTest() -> Int32 {
         "space-partitions/manual-resize-retains-forty-point-step-in-partition-checkpoint")
     _ = action("resize.off", fixture.world())
     let manualA1 = fixture.partition(state, "A1"), originalB1 = fixture.partition(state, "B1")
+    var blocked = fixture.world(enabled: ["A1": false, "B1": false]).objectValue!
+    blocked["observation"] = .object(["isolated_pids": .array([.int(512)])])
+    let partialPlan = ResidentPlanner.plan(actionID: "world.reconcile", state: state, world: .object(blocked))
+    test.check(spacePartitionsRefusesUnchanged(partialPlan, state) && partialPlan.reason == "partial_observation_without_tileable_window"
+        && fixture.world().isolationChanged(from: .object(blocked)) && !fixture.world().isolationChanged(from: fixture.world()),
+        "space-partitions/no-partial-empty-after-final-activation-filter-and-reconcile-on-recovery")
+    for (key, missing) in [("isolated_pids", Int64(512)), ("isolated_window_ids", Int64(12))] {
+        var partial = fixture.world(removed: [12]).objectValue!
+        partial["observation"] = .object([key: .array([.int(missing)])])
+        let first = reconcile(.object(partial))
+        let next = reconcile(.object(partial))
+        test.check(first.status == .accepted && next.status.isOK && spacePartitionsIds(state) == [11, 31, 32]
+            && fixture.partition(state, "B1") == originalB1 && fixture.partition(state, "A1")?.at(path: "isolated_checkpoint") == manualA1,
+            "space-partitions/\(key)-protects-split-without-stacking-checkpoints")
+        let returned = reconcile(fixture.world())
+        test.check(returned.status == .accepted && fixture.partition(state, "A1") == manualA1
+            && fixture.partition(state, "B1") == originalB1, "space-partitions/\(key)-restores-manual-split-on-recovery")
+    }
     _ = reconcile(fixture.world(["A2", "B1"], focus: 21))
     test.check(spacePartitionsIds(state) == [21, 22, 31, 32] && fixture.partition(state, "A1") == manualA1
         && fixture.partition(state, "B1") == originalB1, "space-partitions/A1-to-A2-preserves-departed-and-unaffected-display")

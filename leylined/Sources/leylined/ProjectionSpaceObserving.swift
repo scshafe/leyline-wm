@@ -28,34 +28,60 @@ struct ProjectionSpaceBaseline: Equatable, Sendable {
 
     static func parse(_ rows: [[String: Any]]) -> Result<ProjectionSpaceBaseline, ProjectionObservationFailure> {
         guard !rows.isEmpty else { return .failure(.init(code: "independent_space_observation_unavailable")) }
+        // A malformed Space on a named display does not erase the namespace
+        // of a different display. Ambiguous identifiers still fail closed.
         var next = ProjectionSpaceBaseline()
+        var seen = Set<String>()
+        var firstFailure: ProjectionObservationFailure?
         for row in rows {
             guard let display = row["Display Identifier"] as? String, !display.isEmpty,
-                  let current = row["Current Space"] as? [String: Any],
-                  (current["ManagedSpaceID"] as? NSNumber ?? current["id64"] as? NSNumber)?.uint64Value != nil,
-                  let entries = row["Spaces"] as? [[String: Any]], !entries.isEmpty else {
+                  seen.insert(display).inserted else {
                 return .failure(.init(code: "independent_display_space_incomplete"))
             }
-            for entry in entries {
-                guard let type = entry["type"] as? Int else { return .failure(.init(code: "independent_space_type_unknown")) }
-                let id = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value ?? 0
-                let uuid = entry["uuid"] as? String ?? ""
-                if type != 0 {
-                    // Outside the desktop eligibility contract: an unidentified one stays
-                    // unknown, so a display showing it keeps failing closed.
-                    guard id > 0, !uuid.isEmpty else { continue }
-                    guard next.desktop[id] == nil, next.nonDesktop[id] == nil else {
-                        return .failure(.init(code: "independent_space_identity_ambiguous"))
-                    }
-                    next.nonDesktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
-                    continue
+            switch parseDisplay(row) {
+            case .failure(let failure):
+                if failure.code == "independent_space_identity_ambiguous" { return .failure(failure) }
+                firstFailure = firstFailure ?? failure
+            case .success(let part):
+                let known = Set(next.desktop.keys).union(next.nonDesktop.keys)
+                guard known.isDisjoint(with: part.desktop.keys), known.isDisjoint(with: part.nonDesktop.keys) else {
+                    return .failure(.init(code: "independent_space_identity_ambiguous"))
                 }
-                guard id > 0, !uuid.isEmpty else { return .failure(.init(code: "independent_space_identity_incomplete")) }
+                next.desktop.merge(part.desktop) { old, _ in old }
+                next.nonDesktop.merge(part.nonDesktop) { old, _ in old }
+            }
+        }
+        if next.desktop.isEmpty, let firstFailure { return .failure(firstFailure) }
+        return .success(next)
+    }
+
+    private static func parseDisplay(_ row: [String: Any]) -> Result<ProjectionSpaceBaseline, ProjectionObservationFailure> {
+        var next = ProjectionSpaceBaseline()
+        guard let display = row["Display Identifier"] as? String, !display.isEmpty,
+              let current = row["Current Space"] as? [String: Any],
+              (current["ManagedSpaceID"] as? NSNumber ?? current["id64"] as? NSNumber)?.uint64Value != nil,
+              let entries = row["Spaces"] as? [[String: Any]], !entries.isEmpty else {
+            return .failure(.init(code: "independent_display_space_incomplete"))
+        }
+        for entry in entries {
+            guard let type = entry["type"] as? Int else { return .failure(.init(code: "independent_space_type_unknown")) }
+            let id = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value ?? 0
+            let uuid = entry["uuid"] as? String ?? ""
+            if type != 0 {
+                // Outside the desktop eligibility contract: an unidentified one stays
+                // unknown, so a display showing it keeps failing closed.
+                guard id > 0, !uuid.isEmpty else { continue }
                 guard next.desktop[id] == nil, next.nonDesktop[id] == nil else {
                     return .failure(.init(code: "independent_space_identity_ambiguous"))
                 }
-                next.desktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
+                next.nonDesktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
+                continue
             }
+            guard id > 0, !uuid.isEmpty else { return .failure(.init(code: "independent_space_identity_incomplete")) }
+            guard next.desktop[id] == nil, next.nonDesktop[id] == nil else {
+                return .failure(.init(code: "independent_space_identity_ambiguous"))
+            }
+            next.desktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
         }
         return .success(next)
     }
@@ -225,15 +251,19 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
               let windowDisplay, let currentSpace else { return .failure(.init(code: "independent_space_observation_unavailable")) }
         let cid = connection()
         let ids = [NSNumber(value: windowId)] as CFArray
-        guard let raw = windows(cid, Self.allSpacesMask, ids)?.takeRetainedValue(),
-              let memberships = raw as? [NSNumber], memberships.count == 1,
-              let space = spaces[memberships[0].uint64Value],
-              let rawDisplay = windowDisplay(cid, UInt32(windowId))?.takeRetainedValue(),
-              (rawDisplay as String) == space.displayId else {
+        guard let rawDisplay = windowDisplay(cid, UInt32(windowId))?.takeRetainedValue() else {
             return .failure(.init(code: "independent_window_space_unknown_or_ambiguous"))
         }
+        let display = rawDisplay as String
+        guard let raw = windows(cid, Self.allSpacesMask, ids)?.takeRetainedValue(),
+              let memberships = raw as? [NSNumber], memberships.count == 1,
+              let space = spaces[memberships[0].uint64Value], display == space.displayId else {
+            return .failure(.init(code: "independent_window_space_unknown_or_ambiguous", unavailableDisplay: display))
+        }
         let activeId = currentSpace(cid, rawDisplay)
-        guard activeId > 0 else { return .failure(.init(code: "independent_current_display_space_unavailable")) }
+        guard activeId > 0 else {
+            return .failure(.init(code: "independent_current_display_space_unavailable", unavailableDisplay: display))
+        }
         return .success(.init(key: space.key, displayId: space.displayId,
                              visible: memberships[0].uint64Value == activeId))
     }
@@ -305,7 +335,7 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
         for display in baseline.displays {
             switch baseline.currentContext(display: display, currentSpaceID: currentSpace(cid, display as CFString)) {
             case .success(let context): contexts.append(context)
-            case .failure(let failure): return .failure(failure)
+            case .failure: continue // matched against the active display list at publication
             }
         }
         guard !contexts.isEmpty else { return .failure(.init(code: "independent_current_display_space_unavailable")) }

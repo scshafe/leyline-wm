@@ -132,6 +132,8 @@ final class ResidentActionController: @unchecked Sendable {
         let expectedRevision: UInt64?
         let generation: UInt64
     }
+    // The serial planning queue owns this FIFO. Cross-queue effect completions
+    // only schedule its drain, never access the array or bypass preceding commands.
     private var deferredCommands: [DeferredCommand] = []
     /// Names the latest blocked-resize shade so only its own timer clears it.
     private var resizeBlockedToken: UInt64 = 0
@@ -140,12 +142,14 @@ final class ResidentActionController: @unchecked Sendable {
     private var availableLocked: Bool { persistenceAvailable && geometryAvailable && !observationOverflowed }
     /// No effect in flight or pending, and no command deferred behind one.
     private var commandLaneIdle: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
         let effects = effector.snapshot()
         return effects.at(path: "in_flight") == .null && effects.at(path: "pending_count")?.intValue == 0 && deferredCommands.isEmpty
     }
     /// Queue a command behind the in-flight effect; false when the queue is full and the caller must refuse.
     private func deferCommand(actionID: String, requestID: String, arguments: JSONValue, receipt: UInt64,
                               expectedRevision: UInt64?) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
         guard deferredCommands.count < 32 else { return false }
         lock.lock(); let generation = admissionGeneration; lock.unlock()
         deferredCommands.append(DeferredCommand(actionID: actionID, requestID: requestID, arguments: arguments,
@@ -181,6 +185,20 @@ final class ResidentActionController: @unchecked Sendable {
         "world_incomplete", "space_disabled", "active_space_unknown", "active_space_mismatch",
         "observer_generation_mismatch", "topology_revision_mismatch"]
     static let reconciliationRetryLimit = 3
+    /// @canonical layout_unsettled -- the one record that a layout pass is still owed.
+    /// Any internal layout pass that ended without a verified layout sets it, whatever
+    /// the reason and however many attempts its request had left; only a pass that
+    /// verified its layout, or proved the frames already match, clears it. An
+    /// application's own size constraint is an accepted limitation with its own
+    /// bounded replan, so it leaves nothing owed. Hidden Spaces keep their
+    /// marks without arming the retry until the Space is visible and ON.
+    static func layoutUnsettledReason(status: WmStatus, reason: String?) -> String? {
+        if status == .accepted || (status == .noop && reason == "layout_unchanged") { return nil }
+        let reason = reason ?? "layout_pass_failed"
+        return reconciliationConstraintReasons.contains(reason) ? nil : reason
+    }
+    static func pendingLayoutReason(_ world: JSONValue) -> String? { ResidentLayoutPass.pendingReason(world) }
+    private var reconciliationSpaces: [String: Set<String>] = [:]
     /// How long a blocked resize nudge shades the windows whose minimum size stopped it.
     static let resizeBlockedFlash: DispatchTimeInterval = .milliseconds(450)
     /// Snapshot admission and the planning queue share the feed's input bound.
@@ -195,13 +213,22 @@ final class ResidentActionController: @unchecked Sendable {
     private var persistenceAvailable = true
     private var geometryAvailable = true
     private var effector: ResidentEffector!
+    /// Per-window blame across failed layout passes; guarded by `lock`.
+    private var windowFaults: ResidentWindowFaults
+    private var setterFailures: [String: [String: String]] = [:] // protected by lock, pending requests only
+    private var windowFaultHandler: (@Sendable (ResidentWindowFaults.Fault) -> Void)?
+    private let pointerHeld: @Sendable () -> Bool
 
     init(server: CoreServer, snapshots: TargetedProjectionSnapshot,
          observationQueue: DispatchQueue, journal: ResidentEffectorFileJournal, gap: Int, outerGap: Int? = nil,
          effectPort: (any ResidentEffectorPort)? = nil,
+         windowFaultGraceNanos: UInt64 = ResidentWindowFaults.graceNanos,
+         pointerHeld: @escaping @Sendable () -> Bool = { false },
          stateOnlyAppend: @escaping @Sendable (JSONValue, ResidentEffectorFileJournal) throws -> Void = { try $1.append($0) },
          effectAppend: (@Sendable (JSONValue, ResidentEffectorFileJournal) throws -> Void)? = nil) {
         self.server = server; self.gap = gap; self.outerGap = outerGap; self.journal = journal
+        windowFaults = ResidentWindowFaults(graceNanos: windowFaultGraceNanos)
+        self.pointerHeld = pointerHeld
         self.stateOnlyAppend = stateOnlyAppend
         latest = server.committedSnapshot
         desired = latest.world.at(path: "model_state") ?? .object([:])
@@ -235,6 +262,19 @@ final class ResidentActionController: @unchecked Sendable {
         minimumPort.onMinimumEvidence = { [weak self] evidence in
             guard let self else { return }
             self.queue.async { [self] in _ = effector.observeMinimumEvidence(evidence) }
+        }
+        axPort.onPartialBatch = { [weak self] id, failures, frames in
+            guard let self else { return }
+            self.lock.lock()
+            guard let request = self.activeEffectRequests[id] else { self.lock.unlock(); return }
+            self.setterFailures[id] = failures
+            self.lock.unlock()
+            // The initial setter has not been acknowledged. These targeted
+            // reads can prove partial effects but cannot accept a failed pass.
+            for read in frames {
+                _ = self.effector.observe(requestID: id, windowID: read.id, frame: read.frame,
+                    generation: read.generation, windowGeneration: request.windowGenerations[read.id], timestampNanos: read.stamp)
+            }
         }
         axPort.onFrame = { [weak self] request, window, frame, generation, stamp in
             guard let self else { return }
@@ -318,8 +358,8 @@ final class ResidentActionController: @unchecked Sendable {
             effectFenceRequests.removeAll()
             ignoredLifecycleRevisions.removeAll()
         }
-        if previous.world.worldComplete == false
-            && snapshot.world.worldComplete == true {
+        if snapshot.world.worldComplete == true && (previous.world.worldComplete == false
+            || snapshot.world.isolationChanged(from: previous.world)) {
             recoveredWorldRevisions.insert(snapshot.revision)
         }
         pendingSnapshots.append(snapshot)
@@ -610,6 +650,18 @@ final class ResidentActionController: @unchecked Sendable {
         lock.lock(); inputGenerationReader = reader; lock.unlock()
     }
 
+    /// Called, outside every controller lock, for each window a run of failed layout
+    /// passes gives up on. The handler sets it aside in the observation; this
+    /// controller only keeps the count.
+    func setWindowFaultHandler(_ handler: @escaping @Sendable (ResidentWindowFaults.Fault) -> Void) {
+        lock.lock(); windowFaultHandler = handler; lock.unlock()
+    }
+
+    /// An operator start: every count against a window starts again.
+    func resetWindowFaults() {
+        lock.lock(); windowFaults.reset(); lock.unlock()
+    }
+
     /// Progress never replaces the original event receipt or final WmResult completion.
     func setInputProgressHandler(_ handler: @escaping @Sendable (UInt64, UInt64, UInt64) -> Void) {
         lock.lock(); inputProgressHandler = handler; lock.unlock()
@@ -658,11 +710,18 @@ final class ResidentActionController: @unchecked Sendable {
     }
 
     func finishMaintenance(onFinished: @escaping @Sendable () -> Void = {}) {
+        finishMaintenance(isCurrent: { true }, onFinished: onFinished)
+    }
+
+    func finishMaintenance(isCurrent: @escaping @Sendable () -> Bool,
+                           onFinished: @escaping @Sendable () -> Void) {
         queue.async { [self] in
             desired = server.worldState.at(path: "model_state") ?? .object([:])
-            lock.lock(); persistenceAvailable = true; admissionGeneration &+= 1; lock.unlock()
+            lock.lock()
+            guard isCurrent() else { lock.unlock(); return }
+            persistenceAvailable = true; admissionGeneration &+= 1; lock.unlock()
             _ = server.applyWorldDelta(["event": .string("maintenance_finished"), "persistence_available": .bool(true),
-                "resident_unavailable_reason": .null])
+                "resident_unavailable_reason": .null], commitGuard: { isCurrent() ? nil : "maintenance_retired" })
             onFinished()
         }
     }
@@ -711,8 +770,9 @@ final class ResidentActionController: @unchecked Sendable {
     private func reconciliationProof(_ result: JSONValue) -> JSONValue {
         let verified = server.committedSnapshot
         var reason: String?
-        if WmStatus(rawValue: result.at(path: "status")?.stringValue ?? "")?.isOK != true
-            && !CoreRuntimeServices.isMinimumShortfall(result) {
+        let status = WmStatus(rawValue: result.at(path: "status")?.stringValue ?? "")
+        let verifiedPass = status == .accepted || (status == .noop && result.at(path: "reason") == .string("layout_unchanged"))
+        if !verifiedPass && !CoreRuntimeServices.isMinimumShortfall(result) {
             reason = result.at(path: "reason")?.stringValue ?? "world_reconcile_failed"
         } else {
             let world = normalizedWorld(verified.world)
@@ -999,8 +1059,14 @@ final class ResidentActionController: @unchecked Sendable {
         lock.lock()
         let queued = results.filter { $0.value.at(path: "phase")?.stringValue == "queued" }.keys.sorted()
         let minimumStatus = minimumLearningStatus
+        // A layout pass that is scheduled, planning or not yet answered, or a world
+        // not yet processed: a fresh read now would invalidate it.
+        let reconciling = reconcileScheduled || !reconciliationBatches.isEmpty || !pendingSnapshots.isEmpty
+        let strikes = windowFaults.snapshot
         lock.unlock()
         var value = effector.snapshot().objectValue!
+        value["reconciliation_pending"] = .bool(reconciling)
+        value["window_fault_strikes"] = strikes
         value["controller_nonterminal_request_ids"] = .array(queued.map(JSONValue.string))
         value["minimum_learning_status"] = .string(minimumStatus)
         value["minimum_clamp_learning"] = .string("confirmed_partial_shrink")
@@ -1023,6 +1089,9 @@ final class ResidentActionController: @unchecked Sendable {
         let source = commandSources[requestID] ?? CommandSource(actionID: actionID, origin: "internal_reconcile",
             inputGeneration: nil, receipt: receipt, admissionGeneration: admissionGeneration, eventProvenance: provenance)
         commandSources[requestID] = source
+        if actionID == ResidentActionIDs.worldReconcile {
+            reconciliationSpaces[requestID] = ResidentLayoutPass.visible(latest.world)
+        }
         let snapshot = latest; let available = availableLocked; lock.unlock()
         if isNewSource { Self.recordAdmission(snapshot, source: source, requestID: requestID) }
         if arguments.at(path: "reconciliation_source_overflow")?.boolValue == true {
@@ -1281,7 +1350,9 @@ final class ResidentActionController: @unchecked Sendable {
             value["usable"] = value["usable_frame"]
             return .object(value)
         }
-        let usableKnown = !displays.isEmpty && displays.allSatisfy { $0.at(path: "usable_frame_known")?.boolValue == true }
+        // `context.complete` already requires a usable frame for every listed display
+        // (`JSONValue.worldComplete`); planning additionally needs at least one display.
+        let usableKnown = !displays.isEmpty
         func actualUUID(_ context: JSONValue) -> JSONValue {
             if let explicit = context.at(path: "space_uuid") { return explicit }
             guard let key = context.at(path: "space_key")?.stringValue, !key.contains("runtime:") else { return .null }
@@ -1323,6 +1394,7 @@ final class ResidentActionController: @unchecked Sendable {
             "observer_generation": .int(Int64(clamping: context.observerGeneration)),
             "topology_revision": .int(Int64(clamping: context.topologyRevision)),
             "topology": .object(["displays": .array(displays), "gap": .int(Int64(gap)), "outer_gap": .int(Int64(outerGap ?? gap))]),
+            "observation": raw.at(path: "observation") ?? .null,
             "space_contexts": .array(contexts), "observer_epoch": raw.at(path: "observer_epoch") ?? .null,
             "model_state_revision": raw.at(path: "model_state_revision") ?? .null,
             "windows": .array(windows), "focused_window_id": raw.at(path: "focus.window_id") ?? .null,
@@ -1386,7 +1458,12 @@ final class ResidentActionController: @unchecked Sendable {
         }
     }
 
+    #if LEYLINE_BUILD_TESTS
+    func deferredRequestIDsForTest() -> [String] { queue.sync { deferredCommands.map(\.requestID) } }
+    #endif
+
     private func drainDeferredCommands() {
+        dispatchPrecondition(condition: .onQueue(queue))
         while effector.snapshot().at(path: "in_flight")?.stringValue == nil, !deferredCommands.isEmpty {
             let command = deferredCommands.removeFirst()
             lock.lock(); let fresh = command.generation == admissionGeneration; lock.unlock()
@@ -1420,6 +1497,8 @@ final class ResidentActionController: @unchecked Sendable {
         let metadata = source?.metadata ?? [:]
         let effect = activeEffectRequests[id]
         let completedSnapshot = latest
+        let plannedSpaces = reconciliationSpaces.removeValue(forKey: id)
+        let failures = setterFailures.removeValue(forKey: id) ?? [:]
         let value = JSONValue.object((value.objectValue ?? [:]).merging(metadata))
         results[id] = value
         resultOrder.append(id)
@@ -1455,6 +1534,29 @@ final class ResidentActionController: @unchecked Sendable {
             ResidentPerformanceTrace.shared.record("verified", fields: trace, timestamp: UInt64(stamp))
         }
         var delta: JSONObject = metadata.merging(["event": .string("action_result"), "last_result": value])
+        var layoutPass: ResidentLayoutPass?
+        let layout = value.at(path: "action_id") == .string("world.reconcile")
+            && value.at(path: "origin") == .string("internal_reconcile")
+        let unverifiedWrite = !status.isOK && effect?.effectKind == .frame
+            && value.at(path: "desired_state_committed_revision")?.intValue != nil
+        if layout || unverifiedWrite {
+            let reason = Self.layoutUnsettledReason(status: status, reason: value.at(path: "reason")?.stringValue)
+            var spaces = plannedSpaces ?? ResidentLayoutPass.visible(completedSnapshot.world)
+            if reason != nil, let effect, !effect.frameTargets.isEmpty {
+                // A failed write owes the Spaces targeted by this pass. A
+                // merely focused Space does not acquire another display's work.
+                let targets = Set(effect.frameTargets.keys.compactMap { id -> String? in
+                    if let target = effect.frameTargets[id],
+                       let readback = Frame.from(value.at(path: "landed_frames")?.objectValue?[id]),
+                       Geometry.frameEq(target, readback, tol: ResidentEffector.landedTolerance) { return nil }
+                    return effect.windowSpaceKeys[id]
+                })
+                if !targets.isEmpty { spaces = targets }
+            }
+            if status.isOK || reason != nil {
+                layoutPass = ResidentLayoutPass(spaces: spaces, requestID: id, reason: reason)
+            }
+        }
         // A size an application refused during a held resize is that step's answer, not the
         // end of the mode: the learned minimum re-fits the divider and the resize continues.
         let heldResize = status == .failed && action?.hasPrefix(ResidentActionIDs.resizeAdjustPrefix) == true
@@ -1468,7 +1570,28 @@ final class ResidentActionController: @unchecked Sendable {
             delta = Self.modelProjection(state: state, event: "action_result").merging(delta)
             if status == .failed && !heldResize { delta["mode"] = .string("default") }
         }
-        _ = server.applyWorldDelta(delta)
+        _ = server.applyWorldDelta(delta, layoutPass: layoutPass)
+        if action == ResidentActionIDs.worldReconcile {
+            let reason = value.at(path: "reason")?.stringValue
+            func frames(_ key: String) -> [String: Frame] {
+                Dictionary(uniqueKeysWithValues: (value.at(path: key)?.objectValue ?? [:]).compactMap { id, frame in
+                    Frame.from(frame).map { (id, $0) }
+                })
+            }
+            lock.lock()
+            var faults: [ResidentWindowFaults.Fault] = []
+            if status == .accepted || (status == .noop && reason == "layout_unchanged") { windowFaults.passVerified() }
+            else if status == .failed, let effect, let reason, !pointerHeld() {
+                // A window the operator is holding with the mouse does not stand at
+                // its target, and that is no evidence against the window.
+                faults = windowFaults.passFailed(reason: reason, requested: frames("requested_frames"),
+                    landed: frames("landed_frames"), pids: effect.windowPids, now: DispatchTime.now().uptimeNanoseconds,
+                    setterFailures: failures)
+            }
+            let handler = windowFaultHandler
+            lock.unlock()
+            for fault in faults { handler?(fault) }
+        }
         let retainedMoveSelection = ["move.cancel", "move.drop", "move.level.up", "move.level.down"].contains(action ?? "")
             && status == .accepted && server.worldState.at(path: "model_state.interaction.mode") == .string("move")
         let replacementPreview = value.at(path: "reason")?.stringValue == "candidate_replaced_requires_confirmation"

@@ -249,7 +249,10 @@ func runCore(_ args: [String]) -> Int32 {
     let usableFrames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
     observationQueue.sync { snapshots.setUsableDisplayFrames(usableFrames) }
     let accessibilityObserver = AccessibilityFocusObserver(trustedProvider: observationTrusted)
-    let transientRecovery = ProjectionTransientRecovery(execute: { observationQueue.async(execute: $0) })
+    let recoveryLog = ResidentRecoveryLog(root: root)
+    let membership = WindowMembershipCheck { check in
+        observationQueue.asyncAfter(deadline: .now() + .milliseconds(WindowMembershipCheck.delayMilliseconds), execute: check)
+    }
     let feed = ProjectionInputFeed(
         observer: accessibilityObserver,
         captureTargeted: { snapshots.capture($0) },
@@ -259,7 +262,6 @@ func runCore(_ args: [String]) -> Int32 {
         onHealthChanged: { health in
             server.updateFocusObserverHealth(health)
         },
-        transientRecovery: transientRecovery,
         recoverySessionGeneration: { sessionGeneration.load(ordering: .acquiring) },
         recoveryObservationEpoch: { server.observationEpoch },
         recoveryPermitted: { observationTrusted() && server.worldState.managementEnabled },
@@ -269,7 +271,7 @@ func runCore(_ args: [String]) -> Int32 {
             guard let scope = CoreObservationPublicationScope.admit(delta,
                 sessionGeneration: sessionGeneration.load(ordering: .acquiring)) else { return }
             driver.applyWorld(delta, requiredObservationEpoch: scope.requiredEpoch
-                ?? bootstrap.requiredObservationEpoch ?? transientRecovery.requiredObservationEpoch)
+                ?? bootstrap.requiredObservationEpoch ?? delta["capture_epoch"]?.intValue.map { UInt64(clamping: $0) })
         })
     let cacheAudit = ProjectionCacheIntegrityAudit(
         executeCompletion: { observationQueue.async(execute: $0) },
@@ -287,13 +289,14 @@ func runCore(_ args: [String]) -> Int32 {
     }
 
     let actions = ResidentActionController(server: server, snapshots: snapshots,
-        observationQueue: observationQueue, journal: journal, gap: BorderPalette.thickness)
+        observationQueue: observationQueue, journal: journal, gap: BorderPalette.thickness,
+        pointerHeld: { CGEventSource.buttonState(.combinedSessionState, button: .left) })
     let services: CoreRuntimeServices
     do {
         services = try CoreRuntimeServices(server: server,
             home: ResidentResources.home(), observationQueue: observationQueue,
             feed: feed, snapshots: snapshots, renderer: rendererSetup.renderer, actions: actions,
-            trustedProvider: observationTrusted)
+            journal: journal, trustedProvider: observationTrusted, usableDisplayFrames: { coreUsableDisplayFrames() })
     } catch {
         FileHandle.standardError.write(Data("leylined: INPUT.CONFIGURATION_FAILED \(error)\n".utf8)); return 65
     }
@@ -301,9 +304,27 @@ func runCore(_ args: [String]) -> Int32 {
         driver.publish(snapshot)
         services.receive(snapshot)
         let event = snapshot.world.worldEvent
+        recoveryLog.observe(snapshot, retry: services.retrySnapshot)
+        if WorldEvent.epochRetiring.contains(event) || event == "session_locked" { membership.cancel() }
+        if snapshot.world.managementEnabled && (WorldEvent.external.contains(event)
+            || AccessibilityFocusEventKind.isWindowLifecycle(event)) {
+            let epoch = server.observationEpoch
+            let session = sessionGeneration.load(ordering: .acquiring)
+            membership.activity {
+                guard observationTrusted(), server.observationEpoch == epoch,
+                      sessionGeneration.load(ordering: .acquiring) == session,
+                      server.worldState.managementEnabled, snapshots.windowListChanged() else { return }
+                // Request the normal guarded re-read. A CG difference alone
+                // cannot create or delete a single layout member.
+                _ = server.applyWorldDelta(["event": .string("membership_changed"),
+                    "recovery_pending": .bool(true), "recovery_reason": .string("window_list_changed")],
+                    requiredObservationEpoch: epoch)
+            }
+        }
         if WorldEvent.cacheAuditTriggers.contains(event),
            snapshot.world.worldComplete == true,
            snapshot.world.at(path: "cache_audit_recovery")?.boolValue != true,
+           snapshot.world.at(path: "unsettled_retry")?.boolValue != true,
            let sourceGeneration = snapshot.world.at(path: "observer_generation")?.intValue,
            let sourceSession = snapshot.world.at(path: "observation.session_generation")?.intValue {
             let epoch = server.observationEpoch
@@ -355,7 +376,6 @@ func runCore(_ args: [String]) -> Int32 {
 
     let notificationCenter = NSWorkspace.shared.notificationCenter
     let sessionBecameUnavailable: @Sendable () -> Void = {
-        transientRecovery.invalidate()
         sessionActive.store(false, ordering: .releasing)
         sessionGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
         services.sessionUnavailable()
@@ -387,6 +407,8 @@ func runCore(_ args: [String]) -> Int32 {
                 feed.wake(frontmost: app)
                 guard sessionAvailable(), services.sessionMayResume(),
                       server.worldState.worldComplete == true,
+                      server.worldState.at(path: "resident_running") == .bool(true),
+                      server.worldState.at(path: "resident_starting") != .bool(true),
                       server.worldState.at(path: "persistence_available")?.boolValue != false,
                       server.worldState.at(path: "geometry_available")?.boolValue != false else { return }
                 _ = server.applyWorldDelta(["event": .string("session_recovered"),
@@ -442,11 +464,33 @@ func runCore(_ args: [String]) -> Int32 {
         let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
         observe { feed.applicationLaunched(frontmost: app) }
     }
+    let visibilityTokens = [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification].map { name in
+        notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+            let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
+            observe { feed.visibilityChanged(frontmost: app) }
+        }
+    }
     let wakeToken = notificationCenter.addObserver(
         forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
     ) { _ in
+        // Displays can re-attach across sleep without a screen-parameters
+        // notification this process receives; wake reads their frames again.
+        let frames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
         let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
-        observe { feed.wake(frontmost: app) }
+        observe {
+            snapshots.setUsableDisplayFrames(frames)
+            feed.wake(frontmost: app)
+        }
+    }
+    let screensWakeToken = notificationCenter.addObserver(
+        forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+    ) { _ in
+        let frames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
+        let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
+        observe {
+            snapshots.setUsableDisplayFrames(frames)
+            feed.topologyChanged(frontmost: app)
+        }
     }
     let screenToken = NotificationCenter.default.addObserver(
         forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -469,7 +513,17 @@ func runCore(_ args: [String]) -> Int32 {
     if !windowSpaceNotifications {
         FileHandle.standardError.write(Data("leylined: window Space notifications unavailable\n".utf8))
     }
-    let trustAudit = CoreTrustAudit(read: trustProvider) { isTrusted in
+    let trustAudit = CoreTrustAudit(read: trustProvider, audit: {
+        recoveryLog.observe(server.committedSnapshot, retry: services.retrySnapshot)
+        if sessionAvailable() { services.auditRecovery() }
+        else {
+            // Lost unlock notification. Only affirmative session facts may resume.
+            DispatchQueue.main.async {
+                guard !sessionAvailable(), MainActor.assumeIsolated({ coreReadSessionAvailability() }) else { return }
+                sessionBecameAvailable()
+            }
+        }
+    }) { isTrusted in
         if !isTrusted {
             _ = server.applyWorldDelta(["event": .string("trust_changed"), "focus": .null,
                 "observation": .object(["world_complete": .bool(false), "failure_code": .string("ax_untrusted")])])
@@ -480,8 +534,8 @@ func runCore(_ args: [String]) -> Int32 {
         }
     }
     trustAudit.start()
-    let notificationTokens = [spaceToken, activateToken, terminateToken, launchToken, wakeToken, screenToken,
-        sessionLockedToken, sessionUnlockedToken, sessionActiveToken, sessionInactiveToken]
+    let notificationTokens = [spaceToken, activateToken, terminateToken, launchToken, wakeToken, screensWakeToken, screenToken,
+        sessionLockedToken, sessionUnlockedToken, sessionActiveToken, sessionInactiveToken] + visibilityTokens
     _ = notificationTokens
 
     signal(SIGINT) { _ in exit(0) }

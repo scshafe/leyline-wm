@@ -17,8 +17,44 @@ extension JSONValue {
     var worldEvent: String { at(path: "event")?.stringValue ?? "" }
     /// Management is on unless the state says otherwise.
     var managementEnabled: Bool { at(path: "management_enabled")?.boolValue != false }
-    /// The observation's own completeness claim; nil when it made none.
-    var worldComplete: Bool? { at(path: "observation.world_complete")?.boolValue }
+    /// Displays the topology lists without a usable frame, by display UUID. AppKit
+    /// supplies that frame separately from the display list, so a listed display
+    /// can lack one; nothing can be laid out on it until it arrives.
+    var displaysWithoutUsableFrame: [String] {
+        (at(path: "topology")?.arrayValue ?? [])
+            .filter { $0.at(path: "usable_frame_known")?.boolValue != true }
+            .map { $0.at(path: "display_id")?.stringValue ?? "" }
+    }
+    /// @canonical world_complete -- the one readiness definition the planner, the
+    /// effector, the lifecycle and the controls share: the observation claims a
+    /// complete world and every listed display has a usable frame. Nil when the
+    /// observation made no claim.
+    var worldComplete: Bool? {
+        at(path: "observation.world_complete")?.boolValue.map { $0 && displaysWithoutUsableFrame.isEmpty }
+    }
+    /// The condition that makes the world incomplete, by name; nil when it is
+    /// complete or the observation made no claim. Diagnostics report this instead
+    /// of the bare flag, so a `world_incomplete` refusal names what was missing.
+    var worldIncompleteCause: String? {
+        guard let observed = at(path: "observation.world_complete")?.boolValue else { return nil }
+        if !observed {
+            return at(path: "observation.world_failure_code")?.stringValue
+                ?? at(path: "observation.failure_code")?.stringValue ?? "observation_incomplete"
+        }
+        return displaysWithoutUsableFrame.first.map { "display_usable_frame_unknown:display=\($0)" }
+    }
+    private static let isolationFields = ["isolated_display_ids", "isolated_pids", "isolated_window_ids"]
+    var isolatedScope: String? {
+        Self.isolationFields.first { at(path: "observation." + $0)?.arrayValue?.isEmpty == false }
+    }
+
+    func isolationChanged(from previous: JSONValue) -> Bool {
+        Self.isolationFields.contains { key in
+            let path = "observation." + key
+            return (previous.at(path: path)?.arrayValue ?? []) != (at(path: path)?.arrayValue ?? [])
+        }
+    }
+
     /// A window record that is eligible, on a visible enabled Space and still present.
     var isLiveEnabledWindow: Bool {
         at(path: "eligible")?.boolValue == true && at(path: "space_visible")?.boolValue == true

@@ -105,9 +105,15 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
     /// such row stays required.
     var windowParents: @Sendable (Set<Int64>) -> [Int64: Int64] = { _ in [:] }
     var supportsCacheAudit: Bool { true }
+    func windowId(of element: AXUIElement) -> Int64? { liveProjectionAXWindowIdentity(element).map { Int64($0.windowId) } }
     func auditInventory(ignored: [ProjectionWindowHandle], beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
-        guardedInventory(enrollOwners: { _ in .success(()) }, ignored: ignored, beforeExternalCall: beforeExternalCall)
+        guardedInventory(enrollOwners: { _ in .success(()) }, ignored: ignored, tolerated: [], beforeExternalCall: beforeExternalCall)
+    }
+    func auditInventory(ignored: [ProjectionWindowHandle], tolerating: Set<Int64>,
+                        beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        guardedInventory(enrollOwners: { _ in .success(()) }, ignored: ignored, tolerated: tolerating, beforeExternalCall: beforeExternalCall)
     }
     func auditRead(handle: ProjectionWindowHandle, beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
         -> Result<TargetedWindowObservation, ProjectionObservationFailure> {
@@ -156,13 +162,27 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
 
     func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
-        guardedInventory(enrollOwners: enrollOwners, ignored: [], beforeExternalCall: { nil })
+        guardedInventory(enrollOwners: enrollOwners, ignored: [], tolerated: [], beforeExternalCall: { nil })
     }
-    private func guardedInventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>,
-                                  ignored: [ProjectionWindowHandle], beforeExternalCall: () -> ProjectionObservationFailure?)
+    func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>, tolerating: Set<Int64>)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
-        if let failure = beforeExternalCall() { return .failure(failure) }
-        guard sessionAvailable() else { return .failure(.init(code: "session_locked")) }
+        guardedInventory(enrollOwners: enrollOwners, ignored: [], tolerated: tolerating, isolateKnownOwners: true, beforeExternalCall: { nil })
+    }
+    /// The activity check shares the sweep's visibility policy and makes no AX calls.
+    func visibleDesktopWindowIds() -> Set<Int64>? {
+        guard sessionAvailable() else { return nil }
+        return try? desktopInventory(beforeExternalCall: { nil }).get().ids
+    }
+
+    private struct DesktopInventory {
+        let rows: [[String: Any]]
+        let ids: Set<Int64>
+        let applications: [NSRunningApplication]
+        let systemOwners: Set<pid_t>
+    }
+
+    private func desktopInventory(beforeExternalCall: () -> ProjectionObservationFailure?)
+        -> Result<DesktopInventory, ProjectionObservationFailure> {
         guard let rows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return .failure(.init(code: "cg_bootstrap_read_failed")) }
@@ -184,6 +204,22 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
             ($0[kCGWindowNumber as String] as? NSNumber).map { !outsideDesktop.contains($0.int64Value) } ?? true
         }
         let visibleIds = Set(visible.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.int64Value })
+        return .success(.init(rows: visible, ids: visibleIds, applications: applications, systemOwners: systemOwners))
+    }
+
+    private func guardedInventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>,
+                                  ignored: [ProjectionWindowHandle], tolerated: Set<Int64>, isolateKnownOwners: Bool = false,
+                                  beforeExternalCall: () -> ProjectionObservationFailure?)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        if let failure = beforeExternalCall() { return .failure(failure) }
+        guard sessionAvailable() else { return .failure(.init(code: "session_locked")) }
+        let desktop: DesktopInventory
+        switch desktopInventory(beforeExternalCall: beforeExternalCall) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let value): desktop = value
+        }
+        let visible = desktop.rows, visibleIds = desktop.ids
+        let applications = desktop.applications, systemOwners = desktop.systemOwners
         if let failure = beforeExternalCall() { return .failure(failure) }
         let owners = projectionInventoryOwnerPids(
             visibleOwners: Set(visible.compactMap { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }),
@@ -195,6 +231,7 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
         // fresh positive classification; an omitted/dead AX wrapper is unknown.
         var ignoredIds = Set(ignored.map(\.windowId)).subtracting(visibleIds)
         var inventoryCounts: [String] = []
+        var unavailableOwners: [pid_t: String] = [:]
         for pid in owners.sorted() {
             guard sessionAvailable() else { return .failure(.init(code: "session_locked")) }
             if let failure = beforeExternalCall() { return .failure(failure) }
@@ -207,7 +244,11 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
             let error = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw)
             if error == .noValue { inventoryCounts.append("\(pid)=no_value"); continue }
             guard error == .success, let windows = raw as? [AXUIElement] else {
-                return .failure(.init(code: "ax_inventory_read_failed:pid=\(pid):\(error.rawValue)"))
+                // A single unresponsive process cannot invalidate other owners.
+                // A revoked grant or closed session is never local to that process.
+                guard sessionAvailable(), AXIsProcessTrusted() else { return .failure(.init(code: "ax_untrusted")) }
+                unavailableOwners[pid] = "ax_inventory_read_failed:pid=\(pid):\(error.rawValue)"
+                continue
             }
             inventoryCounts.append("\(pid)=\(windows.count)")
             for element in windows {
@@ -226,9 +267,16 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
                     return AXUIElementSetMessagingTimeout(element, TargetedProjectionSnapshot.axReadTimeoutSeconds)
                 }, onClassification: { standard = $0 }) {
                 case .failure(let failure):
-                    // Invisible known rows were already excluded above. A
-                    // CG-visible expired wrapper cannot certify that numeric ID.
-                    return .failure(failure)
+                    // Never invent an identity for an unclassifiable wrapper.
+                    // The exact visible CG ids still missing below are required
+                    // independently; a conflicting identity remains a hard fence.
+                    if let veto = beforeExternalCall() { return .failure(veto) }
+                    guard sessionAvailable(), AXIsProcessTrusted() else { return .failure(.init(code: "ax_untrusted")) }
+                    if failure.code.hasPrefix("ax_inventory_identity_mismatch")
+                        || failure.code.hasPrefix("ax_inventory_timeout_configuration_failed") {
+                        return .failure(failure)
+                    }
+                    continue
                 case .success(let identity):
                     if let identity {
                         if !standard { ignoredIds.insert(Int64(identity.windowId)) }
@@ -240,32 +288,52 @@ struct LiveTargetedProjectionWindowReader: TargetedProjectionWindowReading {
         }
         let observedIds = Set(handles.map(\.windowId))
         var unresolved = visibleIds.subtracting(observedIds.union(ignoredIds))
+        var rowOwners: [Int64: pid_t] = [:], windowOwners: [Int64: ProjectionWindowOwner] = [:], ownerNames: [pid_t: String] = [:]
+        for row in visible {
+            guard let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
+            let name = row[kCGWindowOwnerName as String] as? String ?? ""
+            if !name.isEmpty { ownerNames[pid] = name }
+            guard let id = (row[kCGWindowNumber as String] as? NSNumber)?.int64Value else { continue }
+            rowOwners[id] = pid
+            windowOwners[id] = ProjectionWindowOwner(pid: pid, name: name)
+        }
+        // Exclusion can only narrow a corroborated cohort. A recycled ID
+        // with conflicting owner evidence invalidates this sweep entirely.
+        guard visibleIds.count == visible.count, rowOwners.count == visibleIds.count,
+              rowOwners.allSatisfy({ $0.key > 0 && $0.value > 0 }),
+              handles.allSatisfy({ handle in
+                  rowOwners[handle.windowId].map { $0 == handle.pid } ?? true
+              }) else {
+            return .failure(.init(code: "world_visible_window_identity_inconsistent"))
+        }
+        let isolated = Set(windowOwners.compactMap { unavailableOwners[$0.value.pid] != nil ? $0.key : nil })
+        unresolved.subtract(isolated)
         // Only a row AX did not list costs the window-server parent read.
         var attached: Set<Int64> = []
         if !unresolved.isEmpty {
             if let failure = beforeExternalCall() { return .failure(failure) }
-            var rowOwners: [Int64: pid_t] = [:]
-            for row in visible {
-                guard let id = (row[kCGWindowNumber as String] as? NSNumber)?.int64Value,
-                      let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
-                rowOwners[id] = pid
-            }
             attached = projectionAttachedChildWindowIds(unresolved, owners: rowOwners,
                 classified: observedIds.intersection(visibleIds), parents: windowParents(unresolved))
             unresolved.subtract(attached)
         }
-        guard unresolved.isEmpty else {
+        // A full sweep may isolate an exact CG-owned row immediately while
+        // accumulating the grace evidence. A detached audit cannot grant this.
+        let known = isolateKnownOwners ? Set(unresolved.filter { $0 > 0 && (rowOwners[$0] ?? 0) > 0 }) : []
+        let split = projectionSplitUnresolvedWindows(unresolved, tolerated: tolerated.union(known), owners: windowOwners)
+        guard split.required.isEmpty else {
             let missing = visible.filter { row in
                 guard let id = (row[kCGWindowNumber as String] as? NSNumber)?.int64Value else { return true }
-                return !observedIds.contains(id) && !attached.contains(id)
+                return !observedIds.contains(id) && !attached.contains(id) && split.left[id] == nil
             }.map { row in
                 "id=\((row[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0),pid=\((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)"
             }.joined(separator: ";")
             return .failure(.init(code: "world_visible_window_set_incomplete:\(missing):observed=\(observedIds.sorted()):inventory=\(inventoryCounts.joined(separator: ","))",
-                                  unresolvedWindowIds: unresolved))
+                                  unresolvedWindowIds: split.required,
+                                  unresolvedOwners: windowOwners.filter { split.required.contains($0.key) }))
         }
-        return .success(.init(handles: handles, visibleWindowIds: visibleIds.subtracting(attached), ownerPids: owners,
-                              ignoredWindowIds: ignoredIds))
+        return .success(.init(handles: handles, visibleWindowIds: visibleIds.subtracting(attached).subtracting(split.left.keys).subtracting(isolated), ownerPids: owners,
+                              ignoredWindowIds: ignoredIds, unreadWindows: split.left, ownerNames: ownerNames,
+                              unavailableOwners: unavailableOwners, sampledOwners: rowOwners))
     }
     func focusedElement(pid: pid_t) -> Result<AXUIElement?, ProjectionObservationFailure> {
         guard sessionAvailable() else { return .failure(.init(code: "session_locked")) }

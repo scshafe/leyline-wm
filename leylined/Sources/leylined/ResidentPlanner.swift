@@ -53,12 +53,10 @@ enum ResidentPlanner {
     /// @canonical planner_eligible_windows -- the one planning membership filter, shared
     /// by planning and the reconcile proof. Nil when the fixed-aspect store is malformed.
     static func eligibleWindows(_ windows: [JSONValue], state: JSONValue) -> [JSONValue]? {
-        let fixedAspect = state.at(path: "fixed_aspect_apps") ?? .array([])
-        guard validFixedAspectStore(fixedAspect) else { return nil }
-        let fixedAspectApps = Set((fixedAspect.arrayValue ?? []).compactMap(\.stringValue))
-        return windows.filter { Autotile.tileable($0)
-            && $0.at(path: "minimized")?.boolValue != true && $0.at(path: "space_enabled")?.boolValue != false
-            && Minsize.winApp($0).map(fixedAspectApps.contains) != true }
+        guard let membership = ResidentWindowEligibility(state) else { return nil }
+        return windows.map(membership.project).filter {
+            $0.at(path: "eligible")?.boolValue != false && Autotile.tileable($0)
+                && $0.at(path: "minimized")?.boolValue != true && $0.at(path: "space_enabled")?.boolValue != false }
     }
     /// Publish a fresh preview of saved intent; this API never commits frames or returns AX targets.
     static func replacementMoveCandidate(state: JSONValue, world: JSONValue, priorInteraction: JSONValue? = nil) -> ResidentPlan {
@@ -107,6 +105,11 @@ enum ResidentPlanner {
             return .object(object)
         }
         guard let eligible = eligibleWindows(windows, state: state) else { return refusal("fixed_aspect_store_invalid") }
+        // Activation and learned constraints can exclude the last healthy
+        // window after capture. Never clear a partition on partial evidence.
+        if reconcile && eligible.isEmpty && world.isolatedScope != nil {
+            return refusal("partial_observation_without_tileable_window")
+        }
         let focus = world.at(path: "focused_window_id")?.intValue
             ?? world.at(path: "focused.id")?.intValue
         if actionID.hasPrefix("nav.focus."), let direction = NavDirection(rawValue: String(actionID.dropFirst("nav.focus.".count))) {
@@ -147,7 +150,7 @@ enum ResidentPlanner {
         }
         let partitions: ResidentSpacePartitions.Prepared
         switch ResidentSpacePartitions.prepare(state: state, world: world, topology: topology,
-                                                observed: eligible, reconcile: reconcile) {
+                                                observed: eligible, reconcile: reconcile, minimums: minimums) {
         case .failure(let failure): return refusal(failure.reason)
         case .success(let prepared): partitions = prepared
         }
@@ -294,7 +297,7 @@ enum ResidentPlanner {
             let retainedState = JSONValue.object(reconciled)
             // An unchanged model is settled only while every window stands at its
             // target. A committed layout whose effect was cancelled re-applies here.
-            let applied = ResidentPlanner.unappliedTargets(result.targets, windows: windows)?.isEmpty ?? true
+            let applied = ResidentPlanner.unappliedTargets(result.targets, windows: windows)?.isEmpty ?? false
             return retainedState == state && result.focusTarget == nil && applied ? noop("layout_unchanged") : ResidentPlan(status: .accepted, reason: nil,
                 state: retainedState, targets: result.targets, focusTarget: result.focusTarget)
         }

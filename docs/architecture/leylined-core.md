@@ -38,6 +38,12 @@ flowchart LR
 | `ResidentInputFault*` | Safety-release evidence and the short keyboard-release notice |
 | `ResidentEffector` / AX port | Bounded compound writes (with an app's `AXEnhancedUserInterface` suspended during them; a setter that times out counts only once a readback shows it applied) and identity-bound landed verification |
 | `CoreRuntimeServices` / `SettingsEvents` | Lifecycle, readiness and settings/border-file changes |
+| `ResidentUnsettledRetry` | The one backoff timer that reads the desktop again while a start is waiting or a layout pass is owed |
+| `ResidentWindowFaults` | Which window a failed layout pass is blamed on, and when repeated blame sets that window aside |
+| `ProjectionUnreadableWindows` | Evidence for temporarily unavailable windows and their readmission |
+| `ProjectionRecovery` / `WindowMembershipCheck` | Consecutive desktop samples and a coalesced window-server comparison after activity |
+| `ResidentLayoutPass` | Per-Space work retained until verification |
+| `ResidentRecoveryLog` | Private rotating recovery records, written outside the authority |
 | `ResidentMaintenance` | Exclusive soft/hard reset epochs with stop acknowledgements |
 | `ResidentInstallation` | Per-user LaunchAgent install, update, removal and service control |
 | `BorderProjection` / `BorderRenderer` | Read-only role/ghost plans and pooled noninteractive panels |

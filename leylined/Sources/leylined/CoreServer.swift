@@ -245,6 +245,7 @@ final class CoreServer: @unchecked Sendable {
     /// production; the self-tests call it directly.
     @discardableResult
     func applyWorldDelta(_ delta: JSONObject, expectedRevision: UInt64? = nil, requiredObservationEpoch: UInt64? = nil,
+                         recoveredJournalRevision: UInt64? = nil, layoutPass: ResidentLayoutPass? = nil,
                          commitGuard: (@Sendable () -> String?)? = nil) -> WmResult {
         // Publication is part of the single-actor transition order. Core
         // writes remain off `lock`, but a second in-process caller cannot
@@ -269,6 +270,16 @@ final class CoreServer: @unchecked Sendable {
             let result = WmResult(status: .refused, revision: timeline.revision, reason: reason)
             lock.unlock(); return result
         }
+        // A failed boot read left the high-water unknown. Restore it and the
+        // checkpoint under this same publication fence, before any new intent.
+        if let high = recoveredJournalRevision {
+            guard timeline.state.at(path: "persistence_available") == .bool(false),
+                  delta["event"] == .string("journal_recovered"), high < UInt64(Int64.max) else {
+                let refusal = WmResult(status: .refused, revision: timeline.revision, reason: "journal_recovery_retired")
+                lock.unlock(); return refusal
+            }
+            if high > timeline.revision.value { timeline = Timeline(state: timeline.state, revision: Revision(high)) }
+        }
         if WorldEvent.epochRetiring.contains(delta["event"]?.stringValue ?? "") {
             observationEpochValue &+= 1
         }
@@ -287,6 +298,11 @@ final class CoreServer: @unchecked Sendable {
             s["observer_epoch"] = .string(observerEpoch)
             let previousTopology = s["topology"]
             for (k, v) in delta { s[k] = v }
+            if delta["windows"] != nil || delta["focus"] != nil || delta["model_state"] != nil,
+               let model = s["model_state"], let membership = ResidentWindowEligibility(model) {
+                membership.apply(to: &s)
+            }
+            if let layoutPass { s["layout_unsettled"] = layoutPass.updating(state.at(path: "layout_unsettled")) }
             s["interaction_invalidated"] = .bool(delta["mode"] == .string("default")
                 && ["move", "resize"].contains(state.at(path: "mode")?.stringValue ?? "default"))
             if let topology = delta["topology"], topology != previousTopology {

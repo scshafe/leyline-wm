@@ -135,6 +135,15 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
     /// Controller proves current epoch, PID, lifetime, Space/display and topology continuity.
     /// A request's original admission generation is retained evidence, never resolver authority.
     var currentObservationGeneration: (@Sendable (ResidentEffectRequest) -> UInt64?)?
+    /// A failed reconcile still reports the final reads and each individual
+    /// setter error. Publish this evidence before its terminal failure.
+    struct PartialFrame: Sendable {
+        let id: String
+        let frame: Frame
+        let generation: UInt64
+        let stamp: UInt64
+    }
+    var onPartialBatch: (@Sendable (String, [String: String], [PartialFrame]) -> Void)?
     var onFrame: (@Sendable (String, String, Frame, UInt64, UInt64) -> Void)?
     var onMinimumEvidence: (@Sendable (ResidentMinimumEvidence) -> Void)?
     var onFocus: (@Sendable (String, String, UInt64, UInt64) -> Void)?
@@ -312,6 +321,17 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
         } else {
             var sizeWrites: [String: ResidentSizeWriteReceipt] = [:]
             var refusedOnce: [String: ResidentMinimumEvidence] = [:]
+            var failures: [String: String] = [:]
+            // Only a named setter failure during a layout pass is local. Scope
+            // loss, lifetime drift, read errors and interactive edits still stop.
+            func recordFailure(_ reason: String, id: String) -> Bool {
+                guard !launch.repairing, request.actionID == ResidentActionIDs.worldReconcile,
+                      targets.count > 1, authorizedGeneration(launch) != nil,
+                      ResidentWindowFaults.setterFailurePrefixes.contains(where: reason.hasPrefix),
+                      reason.hasSuffix(":window=\(id)") else { fail(reason); return false }
+                failures[id] = reason
+                return true
+            }
             for id in targets.keys.sorted() {
                 guard let target = targets[id], let windowID = Int64(id), authorizedGeneration(launch) != nil else {
                     fail("effect_identity_invalidated"); return
@@ -475,10 +495,16 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 // then read the actual size/origin because AppKit may constrain
                 // or re-anchor the window while applying the size change.
                 if resize && move && target.w >= before.w && target.h >= before.h {
-                    if let error = issuePosition() { fail(error); return }
+                    if let error = issuePosition() {
+                        guard recordFailure(error, id: id) else { return }
+                        continue
+                    }
                 }
                 if resize {
-                    if let error = issueSize() { fail(error); return }
+                    if let error = issueSize() {
+                        guard recordFailure(error, id: id) else { return }
+                        continue
+                    }
                     switch read(launch, windowID: windowID) {
                     case .failure(let failure): fail(failure.code); return
                     case .success(let observed):
@@ -496,14 +522,39 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 }
                 guard authorizedGeneration(launch) != nil else { fail("effect_invalidated_between_frame_writes"); return }
                 if move {
-                    if let error = issuePosition() { fail(error); return }
+                    if let error = issuePosition() {
+                        guard recordFailure(error, id: id) else { return }
+                        continue
+                    }
                 }
                 // Cocoa AX position setters can replay their cached size. A
                 // growth anchor still counts when readback says no final move
                 // is needed: the earlier size may have used the old origin.
                 if resize && positionIssued {
-                    if let error = issueSize() { fail(error); return }
+                    if let error = issueSize() {
+                        guard recordFailure(error, id: id) else { return }
+                        continue
+                    }
                 }
+            }
+            if let first = failures.keys.sorted().first, let reason = failures[first] {
+                var partial: [PartialFrame] = []
+                // Read healthy targets first. A setter that timed out must not
+                // consume the remaining budget before any peer can be proved.
+                let sorted = targets.keys.sorted()
+                for id in sorted.filter({ failures[$0] == nil }) + sorted.filter({ failures[$0] != nil }) {
+                    guard let windowID = Int64(id), authorizedGeneration(launch) != nil else {
+                        fail("effect_identity_invalidated"); return
+                    }
+                    if case .success(let result) = read(launch, windowID: windowID) {
+                        partial.append(PartialFrame(id: id, frame: result.observation.frame, generation: result.generation,
+                            stamp: result.completedNanos))
+                    }
+                }
+                guard authorizedGeneration(launch) != nil else { fail("effect_identity_invalidated"); return }
+                onPartialBatch?(request.requestID, failures, partial)
+                fail(reason)
+                return
             }
             var observed: [(String, Readback)] = []
             for id in targets.keys.sorted() {

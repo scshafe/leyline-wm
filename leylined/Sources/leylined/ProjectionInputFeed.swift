@@ -68,7 +68,7 @@ final class ProjectionInputFeed: @unchecked Sendable {
     private let deliver: ProjectionWorldDelivery
     private let executeOnObservationLane: ProjectionObservationExecutor
     private let onHealthChanged: ProjectionFeedHealthDelivery
-    private let transientRecovery: ProjectionTransientRecovery?
+    private var recovery = ProjectionRecovery()
     private let recoverySessionGeneration: @Sendable () -> UInt64
     private let recoveryObservationEpoch: @Sendable () -> UInt64
     private let recoveryPermitted: @Sendable () -> Bool
@@ -110,7 +110,6 @@ final class ProjectionInputFeed: @unchecked Sendable {
         captureTargeted: @escaping TargetedProjectionSnapshotCapture,
         executeOnObservationLane: @escaping ProjectionObservationExecutor,
         onHealthChanged: @escaping ProjectionFeedHealthDelivery = { _ in },
-        transientRecovery: ProjectionTransientRecovery? = nil,
         recoverySessionGeneration: @escaping @Sendable () -> UInt64 = { 0 },
         recoveryObservationEpoch: @escaping @Sendable () -> UInt64 = { 0 },
         recoveryPermitted: @escaping @Sendable () -> Bool = { true },
@@ -120,7 +119,6 @@ final class ProjectionInputFeed: @unchecked Sendable {
         self.capture = captureTargeted
         self.executeOnObservationLane = executeOnObservationLane
         self.onHealthChanged = onHealthChanged
-        self.transientRecovery = transientRecovery
         self.recoverySessionGeneration = recoverySessionGeneration
         self.recoveryObservationEpoch = recoveryObservationEpoch
         self.recoveryPermitted = recoveryPermitted
@@ -196,9 +194,30 @@ final class ProjectionInputFeed: @unchecked Sendable {
         emit(event: "wake_recovery", extra: [:])
     }
 
+    /// Keep a healthy foreground observer attached across a retry. The sweep
+    /// still corroborates the window inventory and every window lifetime.
+    func unsettledRecovery(frontmost application: ProjectionApplication?) {
+        if application?.pid != self.application?.pid || !healthSnapshot().ready {
+            rebind(to: application, rearmRecovery: false)
+        }
+        emit(event: "explicit_recovery", extra: ["unsettled_retry": .bool(true)])
+    }
+
+    func visibilityChanged(frontmost application: ProjectionApplication?) {
+        rebind(to: application)
+        emit(event: "application_visibility_changed", extra: [:])
+    }
+
+    /// The snapshot stopped treating one window as eligible. Publish the cached world
+    /// with that row changed: no rebind and no enumeration, only the focused read
+    /// every ordinary publication makes.
+    func windowSetAside() {
+        emit(event: "window_set_aside", extra: [:])
+    }
+
     func stop() {
         cacheAudit?.stop()
-        transientRecovery?.invalidate()
+        recovery = ProjectionRecovery()
         currentGeneration &+= 1
         admittedWindowGeneration = 0
         admittedWorldWindowGenerations.removeAll()
@@ -214,7 +233,6 @@ final class ProjectionInputFeed: @unchecked Sendable {
         cacheAudit?.cancelForForeground()
         currentGeneration &+= 1
         if rearmRecovery { cacheAudit?.start() }
-        if rearmRecovery { transientRecovery?.rearm(recoveryContext()) }
         admittedWindowGeneration = 0
         admittedWorldWindowGenerations.removeAll()
         resetMailbox()
@@ -316,10 +334,10 @@ final class ProjectionInputFeed: @unchecked Sendable {
         }
     }
 
-    /// Returns the published transient failure, if any, so a recovery attempt can report its own result.
-    @discardableResult
     private func emit(event: String, extra: JSONObject,
-                      accessibilityEvent: AccessibilityFocusEvent? = nil) -> String? {
+                      accessibilityEvent: AccessibilityFocusEvent? = nil) {
+        let epoch = recoveryObservationEpoch()
+        let session = recoverySessionGeneration()
         cacheAudit?.cancelForForeground()
         let snapshot = capture(ProjectionSnapshotRequest(
             reason: event, application: application,
@@ -331,6 +349,7 @@ final class ProjectionInputFeed: @unchecked Sendable {
         var delta = extra
         delta["cache_audit_recovery"] = extra["cache_audit_recovery"] ?? .bool(false)
         delta["cache_audit_requires_recovery"] = .bool(false)
+        delta["unsettled_retry"] = extra["unsettled_retry"] ?? .bool(false)
         delta["event"] = .string(event)
         delta["seq"] = .int(sequence)
         delta["windows_onscreen"] = .int(snapshot.windowsOnscreen)
@@ -370,40 +389,14 @@ final class ProjectionInputFeed: @unchecked Sendable {
             delta["frontmost_pid"] = .null
             delta["frontmost_app"] = .null
         }
-        if let transientRecovery {
-            // A failed focused registration cannot authorize keyboard claims through a cached
-            // positive focused read. Preserve valid world identities while focus remains unavailable.
-            if !health.ready { delta["focus"] = .null }
-            if event == "explicit_recovery", extra["transient_recovery_attempt"]?.boolValue == true {
-                var observation = snapshot.observation
-                observation["world_recovered"] = .bool(health.ready && observation["world_complete"]?.boolValue == true
-                    && (observation["failure_code"] == nil || observation["failure_code"] == .null))
-                delta["observation"] = .object(observation)
-            }
-            delta["transient_recovery"] = transientRecovery.snapshot
-        }
+        guard epoch == recoveryObservationEpoch(), session == recoverySessionGeneration() else { return }
+        // A stale positive focus must never authorize a claim after registration failed.
+        if !health.ready { delta["focus"] = .null }
+        let pending = recovery.observe(event: event, snapshot: snapshot, health: health)
+        delta["recovery_pending"] = .bool(pending != nil)
+        delta["recovery_reason"] = pending.map(JSONValue.string) ?? .null
+        delta["capture_epoch"] = .int(Int64(clamping: epoch))
         deliver(delta)
-        let failures = [snapshot.observation["world_failure_code"]?.stringValue,
-                        snapshot.observation["failure_code"]?.stringValue, health.degradedReason].compactMap { $0 }
-        let transient = failures.first(where: ProjectionTransientRecovery.isTransient)
-        if let code = transient, let transientRecovery {
-            transientRecovery.observeFailure(code, context: recoveryContext(), isCurrent: { [weak self] context in
-                guard let self else { return false }
-                return recoveryPermitted() && recoveryContext() == context
-            }, operation: { [weak self] context, firstFailure in
-                guard let self else { return nil }
-                rebind(to: application, rearmRecovery: false)
-                let failure = emit(event: "explicit_recovery", extra: ["transient_recovery_attempt": .bool(true),
-                    "transient_recovery_first_failure": .string(firstFailure),
-                    "transient_recovery_source_generation": .int(Int64(clamping: context.observerGeneration))])
-                return failure.map { (recoveryContext(), $0) }
-            })
-        }
-        return transient
-    }
-
-    private func recoveryContext() -> ProjectionTransientRecovery.Context {
-        .init(observerGeneration: currentGeneration, sessionGeneration: recoverySessionGeneration(), observationEpoch: recoveryObservationEpoch())
     }
 
     /// Root configures this once on the observation lane. The coordinator's completion executor

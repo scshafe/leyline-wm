@@ -17,6 +17,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     private let menu = NSMenu(title: "Leyline")
     private let spaceMenuRow = NSMenuItem(title: "Space unavailable", action: nil, keyEquivalent: "")
     private let healthRow = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
+    private let setAsideRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let windowsRow = NSMenuItem(title: "Windows", action: nil, keyEquivalent: "")
     private let windowsMenu = NSMenu(title: "Windows")
     private var displayedWindows: [ResidentWindowMenuEntry] = []
@@ -32,6 +33,9 @@ final class ResidentControls: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         menu.addItem(healthRow)
+        setAsideRow.isEnabled = false; setAsideRow.isHidden = true
+        setAsideRow.toolTip = "Leyline could not place or read this window, so it tiled the others. Restart Leyline to try it again."
+        menu.addItem(setAsideRow)
         spaceMenuRow.target = self
         spaceMenuRow.action = #selector(toggleSpace)
         menu.addItem(spaceMenuRow)
@@ -79,6 +83,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
          "desired_running": state.desiredRunning.map(JSONValue.bool) ?? .null,
          "status_item_count": .int(menuItem == nil ? 0 : 1),
          "unavailable_reason": state.unavailableReason.map(JSONValue.string) ?? .null,
+         "set_aside_window_count": .int(Int64(state.setAsideWindows.count)),
          "global_recovery_reachable": .bool(menuItem != nil), "fault_notice": .object(faultNotice.health)]
     }
 
@@ -104,28 +109,16 @@ final class ResidentControls: NSObject, NSMenuDelegate {
               let action = state.selectionAction(windowID: id) else { NSSound.beep(); return }
         onAction(action)
     }
-    private static func humanReason(_ code: String) -> String {
-        let reason = code.lowercased()
-        if reason.contains("session_locked") { return "Desktop locked" }
-        if reason.contains("input_monitoring") { return "Input Monitoring permission needed" }
-        if reason.contains("trust") || reason.contains("permission") { return "Accessibility permission needed" }
-        if reason.contains("journal") || reason.contains("persistence") { return "Saved state needs recovery" }
-        if reason.contains("geometry") || reason.contains("config") || reason.contains("settings") { return "Check Leyline settings" }
-        if reason.contains("maintenance") { return "Recovery in progress" }
-        if reason.contains("space") { return "Space unavailable" }
-        if reason.contains("minimum") || reason.contains("constraint") { return "Windows cannot fit this layout" }
-        if reason.contains("window") || reason.contains("observation") { return "Window information unavailable" }
-        return "Action unavailable"
-    }
-
     private func render() {
         let target = state.toggleTarget
         let enabled = state.toggleManagementEnabled
         menuItem?.button?.image = ResidentStatusIcon.make(state.iconState)
         menuItem?.button?.toolTip = "Leyline: " + (state.iconState == .off ? "OFF" : state.iconState == .on ? "ON" : "Error")
         menuItem?.button?.setAccessibilityLabel("Open Leyline menu, " + state.iconState.rawValue)
-        healthRow.title = state.unavailableReason.map(Self.humanReason) ?? state.status
+        healthRow.title = state.unavailableReason.map(ResidentControlsState.humanReason) ?? state.status
         healthRow.isEnabled = false
+        setAsideRow.title = state.setAsideSummary ?? ""
+        setAsideRow.isHidden = state.setAsideSummary == nil
         spaceMenuRow.title = target.map { _ in "Turn management \(enabled == true ? "off" : "on") on this Space" } ?? "Space unavailable"
         spaceMenuRow.isEnabled = target != nil
         if displayedWindows != state.windowEntries {

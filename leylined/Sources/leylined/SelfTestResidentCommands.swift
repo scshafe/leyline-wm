@@ -304,6 +304,8 @@ private final class ResidentCommandsRig: @unchecked Sendable {
 
     init(fixture: JSONValue, complete: Bool = true, failJournal: Bool = false,
          initialRevision: UInt64 = 0, checkpoint: JSONValue? = nil, normalizeBootstrap: Bool = true, outerGap: Int? = 0,
+         windowFaultGraceNanos: UInt64 = ResidentWindowFaults.graceNanos,
+         pointerHeld: @escaping @Sendable () -> Bool = { false },
          stateOnlyAppend: @escaping @Sendable (JSONValue, ResidentEffectorFileJournal) throws -> Void = { try $1.append($0) },
          effectAppend: (@Sendable (JSONValue, ResidentEffectorFileJournal) throws -> Void)? = nil) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("ley-command-" + UUID().uuidString)
@@ -325,8 +327,9 @@ private final class ResidentCommandsRig: @unchecked Sendable {
             spaces: ResidentCommandsUnusedSpaces())
         controller = ResidentActionController(server: server, snapshots: snapshots,
             observationQueue: DispatchQueue(label: "leylined.test.resident.commands.observation"),
-            journal: journal, gap: fixture.requiredInt("gap"), outerGap: outerGap, effectPort: port, stateOnlyAppend: stateOnlyAppend,
-            effectAppend: effectAppend)
+            journal: journal, gap: fixture.requiredInt("gap"), outerGap: outerGap, effectPort: port,
+            windowFaultGraceNanos: windowFaultGraceNanos, pointerHeld: pointerHeld,
+            stateOnlyAppend: stateOnlyAppend, effectAppend: effectAppend)
         port.server = server
         port.health = { [weak controller] in controller?.health ?? .object([:]) }
         port.mayIssue = { [weak controller] request in controller?.mayIssueEffect(request) == true }
@@ -427,6 +430,10 @@ func runResidentCommandsSelfTest() -> Int32 {
     runStartupRevisionContentionScenarios(fixture: fixture, test: &test)
     runStartupAdmissionContentionScenarios(fixture: fixture, test: &test)
     runStartupDesktopSpaceAwaitScenarios(test: &test)
+    runDisplayGeometryReadinessScenarios(fixture: fixture, test: &test)
+    runResidentUnsettledRetryScenarios(test: &test)
+    runResidentWindowFaultScenarios(test: &test)
+    runWindowSetAsideScenarios(fixture: fixture, test: &test)
     runReactiveLifecycleRefocusScenarios(fixture: fixture, test: &test)
     runLayoutPassModeAuthorityScenarios(fixture: fixture, test: &test)
     do {
@@ -458,6 +465,20 @@ func runResidentCommandsSelfTest() -> Int32 {
         test.check(checkpoint.state != nil && restored.server.currentRevision > checkpoint.highWaterRevision
             && restored.port.issued.isEmpty,
             "resident-commands/recovery-restores-committed-model-highwater-without-replaying-mutations")
+        let ordered = try ResidentCommandsRig(fixture: fixture)
+        ordered.port.hold(true)
+        _ = ordered.act("nav.focus.east", id: "ordered-first")
+        let firstRunning = ordered.port.waitForIssues(1)
+        _ = ordered.act("nav.focus.west", id: "ordered-next")
+        let deferred = ordered.controller.deferredRequestIDsForTest() == ["ordered-next"] && ordered.port.issued.count == 1
+        ordered.port.hold(false)
+        ordered.port.release("ordered-first")
+        let firstResult = ordered.result("ordered-first")
+        let secondResult = ordered.result("ordered-next")
+        test.check(firstRunning && deferred && firstResult?.at(path: "status") == .string("accepted")
+            && secondResult?.at(path: "status") == .string("accepted")
+            && ordered.port.issued.map(\.requestID) == ["ordered-first", "ordered-next"],
+            "resident-commands/ordered-commands-drain-on-planning-queue-in-receipt-order")
         let crossApplication = try ResidentCommandsRig(fixture: fixture)
         crossApplication.port.focusGenerationBump = 1
         _ = crossApplication.act("nav.focus.east", id: "cross-app-navigation")
@@ -2891,7 +2912,8 @@ private func runLostReconcileScenarios(fixture: JSONValue, test: inout SelfTest)
             && cancelled?.at(path: "reason") == .string("invalidated_application_launch_recovery")
             && cancelled?.at(path: "desired_state_committed_revision")?.intValue != nil,
             "lost-reconcile/launch-recovery-cancels-a-committed-reconcile-before-any-window-moves")
-        let observationKeys = ["world_complete", "world_failure_code", "observation_failure_code", "persistence_available"]
+        let observationKeys = ["world_complete", "world_incomplete_cause", "world_failure_code", "observation_failure_code",
+            "persistence_available"]
         let records = ["intent_resolved", "completion"].map { kind in
             traced(held.requestID).first { $0.at(path: "kind") == .string(kind) } }
         test.check(records.allSatisfy { record in
@@ -3059,33 +3081,26 @@ private func runStartupDesktopSpaceAwaitScenarios(test: inout SelfTest) {
                  "action_id": .string(action), "origin": .string("internal_reconcile"),
                  "reconciliation_ready": .bool(false), "reconciliation_failure_reason": .string(reason)])
     }
-    test.check(CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("space_contexts_unavailable"))
-        && CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("space_contexts_ambiguous_or_incomplete")),
-        "startup-desktop-space/full-screen-current-Space-waits-for-the-next-sweep")
-    test.check(!CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("space_identity_unavailable"))
-        && !CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("window_space_membership_or_identity_invalid"))
-        && !CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("space_contexts_unavailable", status: "failed"))
-        && !CoreRuntimeServices.startupAwaitsDesktopSpace(refusal("space_contexts_unavailable", action: "move.start")),
-        "startup-desktop-space/other-refusals-still-park-recovery-needed")
     // Live 2026-11-17: a DuckDuckGo panel with no AX window kept the desktop
     // Space's world incomplete. Start pressed in the menu was refused
     // `queued_command_invalidated` (its seed's own reconcile advanced admission),
     // parked "Recovery needed" under that name and turned observation off.
+    // No refusal ends a start now unless the operator must clear its cause.
     func world(complete: Bool) -> JSONValue {
         .object(["management_enabled": .bool(true), "observation": .object(["world_complete": .bool(complete)])])
     }
+    func waits(_ reason: String, complete: Bool = true) -> Bool {
+        !CoreRuntimeServices.startupNeedsOperator(reason: reason, world: world(complete: complete))
+    }
     let contended = refusal("queued_command_invalidated")
-    test.check(CoreRuntimeServices.startupWaitsForRecovery(contended, trusted: true, world: world(complete: false))
-        && CoreRuntimeServices.startupWaitsForRecovery(refusal("world_incomplete"), trusted: true, world: world(complete: false))
-        && CoreRuntimeServices.startupWaitsForRecovery(contended, trusted: true, world: .object([:]))
-        && CoreRuntimeServices.startupWaitsForRecovery(contended, trusted: false, world: world(complete: true))
-        && CoreRuntimeServices.startupWaitsForRecovery(refusal("space_contexts_unavailable"), trusted: true, world: world(complete: true)),
+    test.check(waits("space_contexts_unavailable") && waits("space_contexts_ambiguous_or_incomplete"),
+        "startup-desktop-space/full-screen-current-Space-waits-for-the-next-sweep")
+    test.check(waits("queued_command_invalidated", complete: false) && waits("world_incomplete", complete: false)
+        && waits("ax_untrusted"),
         "startup-wait/incomplete-world-missing-trust-and-no-desktop-Space-keep-a-start-waiting")
-    test.check(!CoreRuntimeServices.startupWaitsForRecovery(contended, trusted: true, world: world(complete: true))
-        && !CoreRuntimeServices.startupWaitsForRecovery(refusal("space_identity_unavailable"), trusted: true, world: world(complete: true))
-        && !CoreRuntimeServices.startupWaitsForRecovery(refusal("minimum_constraint", status: "failed"), trusted: true,
-            world: world(complete: true)),
-        "startup-wait/a-refusal-on-a-complete-trusted-desktop-world-still-parks-recovery-needed")
+    test.check(waits("queued_command_invalidated") && waits("space_identity_unavailable")
+        && waits("window_space_membership_or_identity_invalid") && waits("minimum_constraint"),
+        "startup-wait/a-refusal-on-a-complete-trusted-desktop-world-waits-instead-of-parking-recovery-needed")
     func reason(_ result: JSONValue, complete: Bool, matched: Bool = true, reconciled: Bool = false, ready: Bool = false) -> String {
         CoreRuntimeServices.startupFailureReason(result, matched: matched, reconciled: reconciled, ready: ready,
             world: world(complete: complete))
@@ -3136,6 +3151,281 @@ private func runStartupDesktopSpaceAwaitScenarios(test: inout SelfTest) {
         && !replans("invalidated_app_activated", baseline: completed, current: opened,
             attempt: CoreRuntimeServices.startupReconciliationRetryLimit),
         "startup-wait/changed-ready-scope-admits-a-bounded-fresh-plan")
+    // Live 2026-12-08: after a sleep the external display was listed without a
+    // usable frame. The observation still claimed a complete world, so the planner
+    // refused `world_incomplete` while the lifecycle saw a ready world: the start
+    // replanned three times on an unchanged world and parked "Recovery needed".
+    // One readiness definition now serves both, so the start waits instead.
+    func display(_ id: String, usable: Bool) -> JSONValue {
+        .object(["display_id": .string(id), "usable_frame_known": .bool(usable)])
+    }
+    var unframed = completed, framed = completed
+    unframed["topology"] = .array([display("BUILT-IN", usable: true), display("EXTERNAL", usable: false)])
+    framed["topology"] = .array([display("BUILT-IN", usable: true), display("EXTERNAL", usable: true)])
+    test.check(JSONValue.object(unframed).worldComplete == false
+        && JSONValue.object(unframed).worldIncompleteCause == "display_usable_frame_unknown:display=EXTERNAL"
+        && JSONValue.object(framed).worldComplete == true && JSONValue.object(framed).worldIncompleteCause == nil
+        && JSONValue.object(completed).worldComplete == true && JSONValue.object(completed).worldIncompleteCause == nil
+        && JSONValue.object(partial).worldComplete == false && JSONValue.object(partial).worldIncompleteCause != nil
+        && JSONValue.object([:]).worldComplete == nil && JSONValue.object([:]).worldIncompleteCause == nil,
+        "world-complete/a-listed-display-without-a-usable-frame-is-an-incomplete-world-with-a-named-cause")
+    test.check(!CoreRuntimeServices.worldReady(.object(unframed)) && CoreRuntimeServices.worldReady(.object(framed))
+        && !replans("world_incomplete", baseline: unframed, current: unframed)
+        && replans("world_incomplete", baseline: unframed, current: framed)
+        && !CoreRuntimeServices.startupNeedsOperator(reason: "world_incomplete", world: .object(unframed))
+        && CoreRuntimeServices.unsettledCause(.object(unframed), trusted: true) == "display_usable_frame_unknown:display=EXTERNAL"
+        && CoreRuntimeServices.unsettledCause(.object(framed), trusted: true) == nil
+        && CoreRuntimeServices.startupFailureReason(refusal("world_incomplete"), matched: true, reconciled: false,
+            ready: false, world: .object(unframed)) == "world_incomplete",
+        "startup-wait/a-display-without-a-usable-frame-keeps-a-start-waiting-without-replanning")
+    func sweep(_ world: JSONObject) -> CoreCommittedSnapshot {
+        var object = world; object["event"] = .string("topology_changed")
+        return CoreCommittedSnapshot(revision: 1, world: .object(object), receiptUptimeNs: 0)
+    }
+    let gate = ResidentStartupSeedGate()
+    let armed = gate.arm(generation: 1, observationEpoch: 1)
+    test.check(armed != nil && gate.observe(sweep(unframed), generation: 1, observationEpoch: 1) == nil
+        && gate.observe(sweep(framed), generation: 1, observationEpoch: 1) == armed,
+        "startup-wait/the-seed-gate-reconciles-only-once-every-display-has-a-usable-frame")
+}
+
+/// The planner, the effector and the trace read the same readiness definition as
+/// the lifecycle: a display listed without a usable frame refuses every command
+/// with zero effects and a named cause, and planning resumes when the frame arrives.
+private func runDisplayGeometryReadinessScenarios(fixture: JSONValue, test: inout SelfTest) {
+    func traced(_ id: String) -> [JSONValue] {
+        var from: UInt64 = 0, records: [JSONValue] = []
+        while true {
+            let events = ResidentPerformanceTrace.shared.snapshot(from: from).at(path: "events")?.arrayValue ?? []
+            records += events.filter { $0.at(path: "request_id") == .string(id) }
+            guard let last = events.last?.at(path: "sequence")?.intValue else { return records }
+            from = UInt64(last)
+        }
+    }
+    do {
+        let rig = try ResidentCommandsRig(fixture: fixture)
+        /// The layout pass the lifecycle runs. The display event schedules its own
+        /// pass first, and losing that admission race is not the answer under test.
+        func reconciled(_ name: String) -> (id: String, result: JSONValue?) {
+            var last: (id: String, result: JSONValue?) = (name, nil)
+            for attempt in 0..<20 {
+                last.id = "\(name)-\(attempt)"
+                rig.controller.reconcile(requestID: last.id)
+                last.result = rig.result(last.id)
+                let reason = last.result?.at(path: "reason")?.stringValue ?? ""
+                if !ResidentActionController.reconciliationRaceReasons.contains(reason) { break }
+            }
+            return last
+        }
+        let known = rig.server.worldState.at(path: "topology")?.arrayValue ?? []
+        let unknown = known.map { display -> JSONValue in
+            guard display.at(path: "display_id") == .string("display-B") else { return display }
+            var object = display.objectValue ?? [:]
+            object["usable_frame_known"] = .bool(false); object["usable_frame"] = nil; object["usable"] = nil
+            return .object(object)
+        }
+        let issuedBefore = rig.port.issued.count
+        _ = rig.server.applyWorldDelta(["event": .string("topology_changed"), "topology": .array(unknown)])
+        let refused = reconciled("display-frame-unknown")
+        let resolved = traced(refused.id).first { $0.at(path: "kind") == .string("intent_resolved") }
+        test.check(known.count == 2 && rig.server.worldState.at(path: "observation.world_complete") == .bool(true)
+            && rig.server.worldState.worldComplete == false
+            && refused.result?.at(path: "status") == .string("refused")
+            && refused.result?.at(path: "reason") == .string("world_incomplete")
+            && rig.port.issued.count == issuedBefore,
+            "display-geometry/a-display-without-a-usable-frame-refuses-the-layout-pass-with-zero-effects")
+        // The owed layout is remembered in the world, not by the request that found
+        // it: a later command's own result leaves the mark standing.
+        let marked = rig.server.worldState.at(path: "layout_unsettled.reason")
+        _ = rig.act("nav.focus.east", id: "display-frame-unknown-command")
+        let command = rig.result("display-frame-unknown-command")
+        test.check(marked == .string("world_incomplete") && command?.at(path: "status") == .string("refused")
+            && rig.server.worldState.at(path: "last_result.request_id") == .string("display-frame-unknown-command")
+            && rig.server.worldState.at(path: "layout_unsettled.reason") == .string("world_incomplete"),
+            "layout-unsettled/a-refused-layout-pass-leaves-a-mark-that-outlives-its-request")
+        test.check(resolved?.at(path: "world_complete") == .bool(false)
+            && resolved?.at(path: "world_incomplete_cause") == .string("display_usable_frame_unknown:display=display-B"),
+            "display-geometry/the-refusal-trace-names-the-display-that-made-the-world-incomplete")
+        _ = rig.server.applyWorldDelta(["event": .string("topology_changed"), "topology": .array(known)])
+        let recovered = reconciled("display-frame-known")
+        test.check(rig.server.worldState.worldComplete == true
+            && ["accepted", "noop"].contains(recovered.result?.at(path: "status")?.stringValue ?? ""),
+            "display-geometry/the-layout-pass-succeeds-again-when-the-usable-frame-arrives")
+        test.check(rig.server.worldState.at(path: "layout_unsettled") == .null
+            && CoreRuntimeServices.unsettledCause(rig.server.worldState, trusted: true) == nil,
+            "layout-unsettled/only-a-verified-layout-pass-clears-the-mark")
+
+        // The whole loop with no event from the desktop. Live 2026-12-08: the display's
+        // usable frame was missing, nothing announced when AppKit had it, and the
+        // resident stayed down until its process was bounced. Here the only thing
+        // that ever supplies the frame is the retry's own read.
+        let loop = try ResidentCommandsRig(fixture: fixture)
+        let deadlines = UnsettledRetryFixture(), reads = Recorded<String>()
+        let frameAvailable = ResidentAtomic<Bool>(false)
+        let retry = ResidentUnsettledRetry(schedule: { deadlines.schedule($0, $1) }, attempt: { [weak server = loop.server] cause, _, finished in
+            guard let server else { finished(false); return }
+            reads.append(cause)
+            // What the feed's read publishes: a full baseline named `explicit_recovery`.
+            _ = server.applyWorldDelta(["event": .string("explicit_recovery"),
+                "topology": .array(frameAvailable.load(ordering: .acquiring) ? known : unknown)])
+            finished(true)
+        })
+        let publications = loop.publications, issuedByBootstrap = loop.port.issued.count
+        loop.server.setCommittedSnapshotHandler { [weak controller = loop.controller] snapshot in
+            publications.record(snapshot); controller?.receive(snapshot)
+            let event = snapshot.world.worldEvent
+            retry.update(cause: CoreRuntimeServices.unsettledCause(snapshot.world, trusted: true),
+                urgent: CoreRuntimeServices.unsettledIsUrgent(snapshot.world), externalEvent: WorldEvent.external.contains(event) || AccessibilityFocusEventKind.isWindowLifecycle(event))
+        }
+        _ = loop.server.applyWorldDelta(["event": .string("topology_changed"), "topology": .array(unknown)])
+        let armed = deadlines.delays == [100] && retry.snapshot.at(path: "cause") == .string("display_usable_frame_unknown:display=display-B")
+        for _ in 0..<8 { deadlines.fireLatest() }
+        let stillOwed = selfTestWaitUntil(seconds: 3) { loop.server.worldState.at(path: "layout_unsettled.reason") == .string("world_incomplete") }
+        test.check(armed && reads.count == 8 && deadlines.delays.suffix(3) == [5_000, 5_000, 5_000] && deadlines.live == 1 && stillOwed
+            && loop.server.worldState.worldComplete == false && loop.port.issued.count == issuedByBootstrap,
+            "unsettled-loop/with-no-event-at-all-the-desktop-is-read-again-on-a-growing-wait-and-nothing-is-moved")
+        frameAvailable.store(true, ordering: .releasing)
+        deadlines.fireLatest()
+        let settled = selfTestWaitUntil(seconds: 3) {
+            loop.server.worldState.worldComplete == true && loop.server.worldState.at(path: "layout_unsettled") == .null
+                && retry.snapshot.at(path: "cause") == .null
+        }
+        test.check(settled && reads.count == 9 && deadlines.live == 0 && retry.snapshot.at(path: "pending") == .bool(false),
+            "unsettled-loop/the-read-that-finds-the-frame-runs-a-layout-pass-and-the-timer-stops")
+        loop.server.setCommittedSnapshotHandler(nil)
+    } catch { test.check(false, "display-geometry/fixture-error: \(error)") }
+}
+
+/// A new window that never takes the frame it is given. Its neighbours land, it does
+/// not, and every layout pass ends without a verified layout. Once the passes give
+/// up on it the observation stops calling it eligible, and the ordinary layout pass
+/// tiles the others without it. The window itself is never moved.
+private func runWindowSetAsideScenarios(fixture: JSONValue, test: inout SelfTest) {
+    let initial = Frame(x: 100, y: 100, w: 400, h: 300)
+    /// Window 4 opens beside windows 1 and 2 and ignores every frame it is sent.
+    func open(_ rig: ResidentCommandsRig) {
+        var windows = rig.server.worldState.at(path: "windows")!.arrayValue!
+        var row = windows[0].objectValue!
+        row["window_id"] = .int(4); row["pid"] = .int(504); row["frame"] = initial.json; row["managed"] = .bool(true)
+        windows.append(.object(row))
+        rig.port.landingOverrides["4"] = initial
+        let receipt = DispatchTime.now().uptimeNanoseconds
+        _ = rig.server.applyWorldDelta(["event": .string("ax_window_created"), "windows": .array(windows),
+            "notification_window_id": .int(4), "notification_receipt_uptime_ns": .int(Int64(receipt)),
+            "observation": .object(["ready": .bool(true), "world_complete": .bool(true), "target_window_id": .int(4),
+                "reason": .string("ax_window_created"), "source_receipt_uptime_ns": .int(Int64(receipt)),
+                "read_completed_uptime_ns": .int(Int64(receipt + 1))])])
+    }
+    /// Run each issued pass to its evidence deadline until `done`, at most `limit` passes.
+    /// Expire each pass only after the port wrote and read back every target of it:
+    /// a pass cut short before that read is, correctly, evidence against no window.
+    func expirePasses(_ rig: ResidentCommandsRig, from start: Int, writes base: Int, limit: Int, until done: () -> Bool) -> [JSONValue] {
+        var results: [JSONValue] = []
+        var index = start, expected = base
+        while results.count < limit, !done(), rig.port.waitForIssues(index + 1) {
+            let request = rig.port.issued[index]
+            expected += max(request.frameTargets.count, 1)
+            _ = selfTestWaitUntil(seconds: 2) { rig.port.writeCount >= expected }
+            rig.port.drainPublications()
+            rig.controller.expireEvidence(at: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+            if let result = rig.result(request.requestID) { results.append(result) }
+            index += 1
+        }
+        return results
+    }
+    func frame(_ rig: ResidentCommandsRig, _ id: Int64) -> Frame? {
+        rig.server.worldState.at(path: "windows")?.arrayValue?.first { $0.at(path: "window_id")?.intValue == id }
+            .flatMap { Frame.from($0.at(path: "frame")) }
+    }
+    func members(_ rig: ResidentCommandsRig) -> Set<Int64> {
+        Set(Arrangement.memberWindows(rig.server.worldState.at(path: "model_state.arrangement") ?? .null)
+            .compactMap { $0.at(path: "window_id")?.intValue })
+    }
+    do {
+        let rig = try ResidentCommandsRig(fixture: fixture, windowFaultGraceNanos: 0)
+        let settledOne = frame(rig, 1), settledTwo = frame(rig, 2)
+        let faults = Recorded<ResidentWindowFaults.Fault>()
+        let publisher = DispatchQueue(label: "leylined.test.window.set.aside")
+        rig.controller.setWindowFaultHandler { [weak server = rig.server] fault in
+            faults.append(fault)
+            // What the observation publishes: the same world with that row not eligible.
+            publisher.async { [weak server] in
+                guard let server else { return }
+                let windows = (server.worldState.at(path: "windows")?.arrayValue ?? []).map { window -> JSONValue in
+                    guard window.at(path: "window_id")?.intValue == fault.windowID else { return window }
+                    var row = window.objectValue ?? [:]
+                    row["eligible"] = .bool(false); row["managed"] = .bool(false); row["set_aside"] = .string(fault.reason)
+                    return .object(row)
+                }
+                _ = server.applyWorldDelta(["event": .string("window_set_aside"), "windows": .array(windows)])
+            }
+        }
+        let issuedBefore = rig.port.issued.count, writesBefore = rig.port.writeCount
+        open(rig)
+        let passes = expirePasses(rig, from: issuedBefore, writes: writesBefore, limit: 6) { faults.count > 0 }
+        let first = passes.first
+        // The third blamed pass raises the fault from the controller's own queue; a
+        // fourth pass may already be issued by then, so only the first three are judged.
+        let raised = selfTestWaitUntil(seconds: 3) { faults.count > 0 }
+        test.check(raised && passes.count >= ResidentWindowFaults.strikeLimit
+            && passes.prefix(ResidentWindowFaults.strikeLimit).allSatisfy {
+                $0.at(path: "status") == .string("failed") && $0.at(path: "reason") == .string("targeted_evidence_timeout") }
+            && Frame.from(first?.at(path: "landed_frames.4")) == initial && first?.at(path: "requested_frames.4") != nil
+            && first?.at(path: "requested_frames.1") != nil
+            && Frame.from(first?.at(path: "landed_frames.1")) == Frame.from(first?.at(path: "requested_frames.1"))
+            && faults.values == [.init(windowID: 4, pid: 504, reason: "targeted_evidence_timeout")],
+            "window-set-aside/three-passes-that-land-every-window-but-one-give-up-on-that-window-only")
+        let settled = selfTestWaitUntil(seconds: 4) {
+            rig.server.worldState.at(path: "layout_unsettled") == .null && members(rig) == [1, 2]
+                && frame(rig, 1) == settledOne && frame(rig, 2) == settledTwo
+                && rig.controller.health.at(path: "in_flight") == .null
+        }
+        if !settled {
+            print("window-set-aside diagnostic: unsettled=" + (rig.server.worldState.at(path: "layout_unsettled") ?? .null).canonical()
+                + " members=\(members(rig).sorted()) last=" + (rig.server.worldState.at(path: "last_result") ?? .null).canonical())
+        }
+        test.check(settled && frame(rig, 4) == initial && faults.count == 1
+            && rig.server.worldState.at(path: "windows")?.arrayValue?.first(where: { $0.at(path: "window_id")?.intValue == 4 })?
+                .at(path: "set_aside") == .string("targeted_evidence_timeout")
+            && CoreRuntimeServices.unsettledCause(rig.server.worldState, trusted: true) == nil
+            && rig.controller.health.at(path: "window_fault_strikes") == .object([:]),
+            "window-set-aside/the-rest-of-the-layout-settles-and-the-refusing-window-is-left-where-it-was")
+        rig.controller.setWindowFaultHandler { _ in }
+
+        // Inside the grace nothing is given up on: the layout stays owed and is retried.
+        let patient = try ResidentCommandsRig(fixture: fixture)
+        let early = Recorded<ResidentWindowFaults.Fault>()
+        patient.controller.setWindowFaultHandler { early.append($0) }
+        let before = patient.port.issued.count, patientWrites = patient.port.writeCount
+        open(patient)
+        let retried = expirePasses(patient, from: before, writes: patientWrites, limit: ResidentActionController.reconciliationRetryLimit + 1) { false }
+        let owed = selfTestWaitUntil(seconds: 3) {
+            patient.server.worldState.at(path: "layout_unsettled.reason") == .string("targeted_evidence_timeout")
+        }
+        test.check(retried.count == ResidentActionController.reconciliationRetryLimit + 1 && early.count == 0 && owed
+            && (patient.controller.health.at(path: "window_fault_strikes.504:4.strikes")?.intValue ?? 0) >= Int64(ResidentWindowFaults.strikeLimit)
+            && members(patient).contains(4)
+            && CoreRuntimeServices.unsettledCause(patient.server.worldState, trusted: true) == "targeted_evidence_timeout",
+            "window-set-aside/inside-the-grace-the-window-keeps-its-tile-and-the-layout-pass-stays-owed")
+        patient.controller.resetWindowFaults()
+        test.check(patient.controller.health.at(path: "window_fault_strikes") == .object([:]),
+            "window-set-aside/an-operator-start-begins-every-count-again")
+        patient.controller.setWindowFaultHandler { _ in }
+
+        // A window the operator is holding with the mouse is off its target by the
+        // operator's hand: those passes count against nothing.
+        let dragged = try ResidentCommandsRig(fixture: fixture, windowFaultGraceNanos: 0, pointerHeld: { true })
+        let held = Recorded<ResidentWindowFaults.Fault>()
+        dragged.controller.setWindowFaultHandler { held.append($0) }
+        let draggedBefore = dragged.port.issued.count, draggedWrites = dragged.port.writeCount
+        open(dragged)
+        let heldPasses = expirePasses(dragged, from: draggedBefore, writes: draggedWrites, limit: ResidentActionController.reconciliationRetryLimit + 1) { false }
+        test.check(heldPasses.count == ResidentActionController.reconciliationRetryLimit + 1 && held.count == 0
+            && heldPasses.allSatisfy { $0.at(path: "reason") == .string("targeted_evidence_timeout") }
+            && dragged.controller.health.at(path: "window_fault_strikes") == .object([:]) && members(dragged).contains(4),
+            "window-set-aside/a-pass-that-fails-while-a-mouse-button-is-held-counts-against-nothing")
+        dragged.controller.setWindowFaultHandler { _ in }
+    } catch { test.check(false, "window-set-aside/fixture-error: \(error)") }
 }
 
 /// A Space switch publishes `space_changed` (which wakes the startup seed gate)

@@ -66,6 +66,8 @@ struct ResidentControlsState: Sendable {
     private(set) var desiredRunning: Bool?
     private(set) var status = "Starting"
     private(set) var unavailableReason: String?
+    /// Labels of the windows a layout pass gave up on, in window-ID order.
+    private(set) var setAsideWindows: [String] = []
     private var observedWindows: [ResidentWindowMenuEntry] = []
     private var menuRevision: UInt64 = 0
     private var liveWorld: JSONValue = .object([:])
@@ -83,17 +85,67 @@ struct ResidentControlsState: Sendable {
         globallyRunning = object["resident_running"]?.boolValue ?? globallyRunning
         desiredRunning = object["desired_running"]?.boolValue
         observedWindows = Self.windowEntries(world: world)
+        setAsideWindows = (world.at(path: "windows")?.arrayValue ?? [])
+            .filter { $0.at(path: "set_aside")?.stringValue != nil && $0.at(path: "destroyed")?.boolValue != true }
+            .sorted { ($0.at(path: "window_id")?.intValue ?? 0) < ($1.at(path: "window_id")?.intValue ?? 0) }
+            .map { Self.windowLabel($0) }
+            // Windows a full read is finishing without have no row; the observation names them.
+            + (world.at(path: "observation.unreadable_windows")?.arrayValue ?? []).map {
+                let app = $0.at(path: "app")?.stringValue ?? ""
+                return (app.isEmpty ? "Window \($0.at(path: "window_id")?.intValue ?? 0)" : app) + " (not readable)"
+            }
         currentWindows = observedWindows.filter { $0.target == currentTarget }
         let result = object["last_result"]
         let fault = ["failed", "refused"].contains(result?.at(path: "status")?.stringValue ?? "")
             ? result?.at(path: "reason")?.stringValue : nil
         let residentReason: String? = object["resident_unavailable_reason"]?.stringValue ?? fault
+            ?? ResidentActionController.pendingLayoutReason(world)
         let observationReason: String? = object["observation"]?.at(path: "world_failure_code")?.stringValue
             ?? object["observation"]?.at(path: "failure_code")?.stringValue
+            ?? world.worldIncompleteCause
         let spaceReason: String? = currentTarget == nil ? "space_identity_unavailable" : nil
-        unavailableReason = residentReason ?? observationReason ?? spaceReason
+        // `world_incomplete` is a summary. While the world is still incomplete the
+        // status names the condition that makes it so.
+        // A start that is waiting published the reason its last attempt ended with; if
+        // the world has gone incomplete since, that is the live cause.
+        let waiting = object["resident_starting"]?.boolValue == true && world.worldComplete == false
+        let namedCause = residentReason == "world_incomplete" || waiting ? world.worldIncompleteCause : nil
+        unavailableReason = namedCause ?? residentReason ?? observationReason ?? spaceReason
         status = object["resident_status"]?.stringValue
             ?? (globallyRunning ? (currentTarget == nil ? "Space unavailable" : "Running") : "Stopped")
+    }
+
+    /// The status row's wording for a machine-readable reason.
+    static func humanReason(_ code: String) -> String {
+        let reason = code.lowercased()
+        if reason.contains("session_locked") { return "Desktop locked" }
+        if reason.contains("input_monitoring") || reason == "resident_input_unavailable" { return "Input Monitoring permission needed" }
+        if reason.contains("trust") || reason.contains("permission") { return "Accessibility permission needed" }
+        if reason.contains("journal") || reason.contains("persistence") || reason.contains("store_invalid") { return "Saved state needs recovery" }
+        if reason.contains("geometry") || reason.contains("config") || reason.contains("settings") { return "Check Leyline settings" }
+        if reason.contains("maintenance") { return "Recovery in progress" }
+        if reason.contains("space") { return "Space unavailable" }
+        if reason.contains("display") { return "Display information unavailable" }
+        if reason.contains("minimum") || reason.contains("constraint") { return "Windows cannot fit this layout" }
+        if reason.contains("window") || reason.contains("observation") || reason.contains("world_incomplete") {
+            return "Window information unavailable"
+        }
+        return "Action unavailable"
+    }
+
+    /// The menu row for windows left untiled; nil when every window took its frame.
+    var setAsideSummary: String? {
+        switch setAsideWindows.count {
+        case 0: return nil
+        case 1: return "Not tiled: " + setAsideWindows[0]
+        default: return "Not tiled: \(setAsideWindows.count) windows"
+        }
+    }
+
+    static func windowLabel(_ window: JSONValue) -> String {
+        let app = window.at(path: "app")?.stringValue, title = window.at(path: "title")?.stringValue
+        let label = [app, title].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " — ")
+        return label.isEmpty ? "Window \(window.at(path: "window_id")?.intValue ?? 0)" : label
     }
 
     var iconState: ResidentStatusIconState {
@@ -178,12 +230,9 @@ struct ResidentControlsState: Sendable {
                   window.at(path: "space_visible")?.boolValue == true,
                   let space = window.at(path: "space_key")?.stringValue, !space.isEmpty, !space.contains("runtime:"),
                   let display = window.at(path: "display_id")?.stringValue, !display.isEmpty else { return nil }
-            let app = window.at(path: "app")?.stringValue
-            let title = window.at(path: "title")?.stringValue
-            let label = [app, title].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " — ")
             let enabled = world.at(path: "space_activation")?.objectValue?[space]?.boolValue
                 ?? window.at(path: "space_enabled")?.boolValue
-            return ResidentWindowMenuEntry(windowID: id, title: label.isEmpty ? "Window \(id)" : label,
+            return ResidentWindowMenuEntry(windowID: id, title: windowLabel(window),
                 target: ResidentSpaceTarget(spaceKey: space, displayId: display),
                 pid: window.at(path: "pid")?.intValue, windowGeneration: window.at(path: "window_generation")?.intValue,
                 observerEpoch: world.at(path: "observer_epoch")?.stringValue,

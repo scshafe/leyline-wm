@@ -70,12 +70,12 @@ func validateResponsivenessInventory(_ inventory: JSONValue, root: String) -> [S
         }
     }
     if inventory.at(path: "queue.maximum_ordered_pending")?.intValue != Int64(ResponsivenessEvidence.maximumOrderedQueueDepth)
-        || inventory.at(path: "queue.maximum_pending_desired_per_lane")?.intValue != 1 { errors.append("unbounded_or_changed_queue") }
+        || inventory.at(path: "queue.maximum_pending_desired_per_lane")?.intValue != Int64(ResponsivenessEvidence.maximumPendingDesiredPerLane) { errors.append("unbounded_or_changed_queue") }
     let timerIDs = (inventory.at(path: "timers")?.arrayValue ?? []).compactMap { $0.at(path: "id")?.stringValue }
     if Set(timerIDs) != ["tap_liveness", "targeted_evidence_deadline", "cache_integrity_audit", "core_authority_heartbeat",
                         "ax_message_deadline", "ax_targeted_total_read_deadline", "subscriber_send_deadline", "core_trust_audit",
-                        "resident_client_completion_deadline", "exclusive_maintenance_deadline", "ax_transient_recovery", "ax_settled_handle_repair", "resident_control_completion_deadline", "input_fault_notice_dismissal", "socket_frame_read_deadline"]
-        || timerIDs.count != 15 { errors.append("unlisted_or_missing_timer") }
+                        "resident_client_completion_deadline", "exclusive_maintenance_deadline", "unsettled_retry", "lost_event_check", "ax_settled_handle_repair", "resident_control_completion_deadline", "input_fault_notice_dismissal", "socket_frame_read_deadline"]
+        || timerIDs.count != 16 { errors.append("unlisted_or_missing_timer") }
     for timer in inventory.at(path: "timers")?.arrayValue ?? [] {
         if timer.at(path: "interaction_poll")?.boolValue != false
             || (timer.at(path: "deadline_ms")?.numberValue ?? 0) <= 0
@@ -90,10 +90,12 @@ func validateResponsivenessInventory(_ inventory: JSONValue, root: String) -> [S
                 || timer.at(path: "maximum_deadline_ms")?.intValue != 60000) {
             errors.append("invalid_client_deadline_boundary")
         }
-        if timer.at(path: "id")?.stringValue == "ax_transient_recovery"
+        if timer.at(path: "id")?.stringValue == "unsettled_retry"
             && (timer.at(path: "recurring")?.boolValue != false
                 || timer.at(path: "idle_cost")?.intValue != 0
-                || timer.at(path: "deadline_ms")?.intValue != 100) {
+                || timer.at(path: "deadline_ms")?.intValue != Int64(ResidentUnsettledRetry.firstDelayMilliseconds)
+                || timer.at(path: "urgent_cap_ms")?.intValue != Int64(ResidentUnsettledRetry.delayCapMilliseconds)
+                || timer.at(path: "layout_cap_ms")?.intValue != Int64(ResidentUnsettledRetry.relaxedDelayCapMilliseconds)) {
             errors.append("invalid_ax_recovery_boundary")
         }
     }
@@ -107,10 +109,9 @@ func validateResponsivenessInventory(_ inventory: JSONValue, root: String) -> [S
     }
     // Frozen structural contracts are independent of the supplied fixture. Deleting/changing a
     // core ceiling or timer cost must not make the same validator green by editing its input.
-    // v1 adds a 2-second bounded socket frame read to the 14 existing purposes.
     // Hash the model's insertion-ordered canonical wire bytes, including string escapes.
     let frozenHashes = ["budgets": "53e97a6a45449ccbd633227e0941f0218a69a6a6195c640520f4685f1da8cf2e",
-        "timers": "4d6b198c7a567c0842c1165f10f10a8e720f49014a7b72311f94d098ba16cd9c",
+        "timers": "582e66bd4ef2e7f53ff447785de2f598825f1084d23f0f2c603201ec631e48b0",
         "scenes": "4c4278947a177e813cede66e0275133d6f32dc62a95f7c6969a852cac84b21fd"]
     for (key, expected) in frozenHashes {
         let canonical = (inventory.at(path: key) ?? .null).canonical()
@@ -132,6 +133,17 @@ func runResponsivenessSelfTest(_ args: [String]) -> Int32 {
         print(inventory.canonical())
         return validateResponsivenessInventory(inventory, root: root).isEmpty ? 0 : 1
     }
+    let scenarios = try? JSONValue.parse(Data(contentsOf: URL(fileURLWithPath: root + "/tests/native-acceptance/scenarios.json")))
+    func ceiling(_ id: String, _ key: String) -> Double? {
+        scenarios?.at(path: "budgets")?.arrayValue?.first { $0.at(path: "id") == .string(id) }?.at(path: key)?.numberValue
+    }
+    tests.check(ceiling("border_submission", "p95_ms") == ResponsivenessEvidence.borderSubmissionP95Ms
+        && ceiling("border_visible", "p95_ms") == ResponsivenessEvidence.borderVisibleP95Ms
+        && ceiling("tap_release", "max_ms") == ResponsivenessEvidence.tapReleaseDeadlineMs,
+        "responsiveness/native-budgets-match-acceptance-scenarios")
+    tests.check(inventory.at(path: "timers")?.arrayValue?.first { $0.at(path: "id") == .string("lost_event_check") }?
+        .at(path: "deadline_ms")?.intValue == Int64(WindowMembershipCheck.delayMilliseconds),
+        "responsiveness/activity-check-delay-matches-inventory")
     let valid = validateResponsivenessInventory(inventory, root: root)
     tests.check(valid.isEmpty, "responsiveness/source-bound-full-inventory")
     for error in valid { print("    " + error) }

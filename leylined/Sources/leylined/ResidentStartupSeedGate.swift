@@ -15,6 +15,9 @@ final class ResidentStartupSeedGate: @unchecked Sendable {
     private var reconciling = false
 
     var blocksClaims: Bool { lock.withLock { awaiting } }
+    /// A startup reconciliation is in flight. The unsettled retry holds meanwhile:
+    /// a fresh read would cancel the frames that reconciliation is still placing.
+    var isReconciling: Bool { lock.withLock { awaiting && reconciling } }
 
     func arm(generation: UInt64, observationEpoch: UInt64) -> Scope? {
         lock.withLock {
@@ -64,6 +67,18 @@ final class ResidentStartupSeedGate: @unchecked Sendable {
             guard awaiting, scope == token, token.generation == generation, token.observationEpoch == observationEpoch else { return false }
             reconciling = false
             return true
+        }
+    }
+
+    /// A start that finished its reconciliation but could not publish Running goes
+    /// back to waiting: the world moved underneath it, and the next complete
+    /// baseline runs the reconciliation again.
+    @discardableResult
+    func resumeWaiting(generation: UInt64, observationEpoch: UInt64) -> Scope {
+        lock.withLock {
+            let token = Scope(generation: generation, observationEpoch: observationEpoch)
+            awaiting = true; scope = token; reconciling = false
+            return token
         }
     }
 

@@ -305,6 +305,30 @@ func runResidentPlannerCompletionScenarios(tests: inout SelfTest) {
     tests.check(unavoidable.status == .accepted && unavoidable.state.at(path: "arrangement.bindings.1:0:0.minimum_fit") == .string("unavoidable")
         && Arrangement.memberWindows(unavoidable.state.at(path: "arrangement")!).count == 2,
         "planner-completion/minimum-larger-than-display-is-explicit-and-never-ejects-managed-member")
+    // Restoring an overloaded parcel must drop stale floors from both the saved
+    // member and the binding. The next pass should see exactly the same shape.
+    if let collapsed = unavoidable.state.at(path: "arrangement") {
+        let cleared = Arrangement.mapBindingTree(collapsed, binding: { $0["min_size"] = nil },
+            member: { $0["min_size"] = nil })
+        let restored = Arrangement.resolvingAutomaticOverload(store: cleared, topo: topology, focused: 2)
+        tests.check(restored?.at(path: "bindings")?.objectValue?.count == 2
+            && restored?.at(path: "bindings")?.objectValue?.values.allSatisfy { $0.at(path: "min_size") == nil } == true,
+            "planner-completion/restored-floorless-bindings-have-no-empty-minimum")
+    }
+    var cappedWorld = resizeWorld.objectValue!
+    cappedWorld["windows"] = .array(resizeWorld.at(path: "windows")!.arrayValue!.map { window in
+        .object(window.objectValue!.merging(["app": .string("fixture-\(window.at(path: "window_id")!.intValue!)")]))
+    })
+    var oldShape = resizeState.at(path: "arrangement")!.objectValue!
+    var oldBindings = oldShape["bindings"]!.objectValue!
+    oldBindings["1:1:0"] = .object(["window_id": .int(2), "min_size": .object(["w": .int(2000)])])
+    oldShape["bindings"] = .object(oldBindings)
+    let staleCheckpoint = plannerSpaceState(.object(["arrangement": .object(oldShape),
+        "minimum_sizes": .object(["fixture-2": .object(["w": .int(2000)])])]), world: .object(cappedWorld))
+    let capped = ResidentPlanner.plan(actionID: "world.reconcile", state: staleCheckpoint, world: .object(cappedWorld))
+    tests.check(capped.status.isOK && capped.state.at(path: "arrangement.bindings")?.objectValue?.count == 2
+        && capped.state.at(path: "arrangement.bindings.1:1:0.min_size") == nil,
+        "planner-completion/stale-capped-floor-cannot-collapse-split-for-one-pass")
     var closedState = resizeState.objectValue!; closedState["confirmed_focus_window_id"] = .int(2)
     closedState["focus_history"] = .array([.object(["window_id": .int(2), "pid": .int(502), "window_generation": .int(1)]),
         .object(["window_id": .int(1), "pid": .int(501), "window_generation": .int(1)])])

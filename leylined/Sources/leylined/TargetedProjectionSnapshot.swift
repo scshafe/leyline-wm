@@ -52,6 +52,11 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
     private var ownerPids: Set<pid_t> = []
     private var observedOwnerPids: Set<pid_t> = []
     private var coveredWindowIds: Set<Int64> = []
+    /// Only a fresh sweep may re-admit an isolated owner or display.
+    private var isolatedOwners: [pid_t: String] = [:]
+    private var isolatedDisplays: [String: String] = [:]
+    private var sampledWindowIds: Set<Int64>?
+    private var unreadThisSweep = Set<Int64>()
     private var cachedTopology: [JSONValue] = []
     private var usableDisplayFrames: [String: Frame] = [:]
     private var focusId: Int64?
@@ -61,6 +66,18 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
     }
     private var windowLifetimes: [Int64: WindowLifetime] = [:]
     private var nextWindowLifetime: UInt64 = 0
+    /// @canonical window_set_aside -- windows a layout pass gave up on, by window ID.
+    /// Such a window is observed like any other and is not eligible, so every reader
+    /// of the row leaves it where it stands. The entry ends with the window, with its
+    /// application, or with an operator start; a failed read does not end it.
+    private struct SetAside: Sendable {
+        let pid: pid_t
+        let reason: String
+    }
+    private var setAside: [Int64: SetAside] = [:]
+    static let setAsideCapacity = 64
+    /// Failures attributed to a specific window over successive full reads.
+    private var unreadable: ProjectionUnreadableWindows
     private var latestTargetObservation: JSONObject = [:]
     private var observerGeneration: UInt64 = 0
     private var worldComplete = false
@@ -89,7 +106,9 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         guard reader.supportsCacheAudit, let spaceProbe = spaces.makeAuditProbe() else { return .failure(.init(code: "cache_audit_backend_unsupported")) }
         let revision = currentAuditRevision, session = sessionGeneration(), owners = ownerPids
         let observed = cachedWindows, retained = handles, reader = reader, matches = elementsMatch
+        let unavailable = Set(isolatedOwners.keys)
         let topologyReader = displayTopologyReader, topology = cachedTopology, usable = usableDisplayFrames
+        let aside = setAside, unread = unreadable.tolerated.union(unreadThisSweep)
         let ignored = retained.values.filter { handle in
             guard let record = observed[handle.windowId], let role = record["role"]?.stringValue, let subrole = record["subrole"]?.stringValue else { return false }
             return role != "AXWindow" || subrole != "AXStandardWindow"
@@ -117,14 +136,20 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                 }
                 enumerations = 1; recordCost(enumerations, reads, displays)
                 let inventory: ProjectionWindowInventory
-                switch reader.auditInventory(ignored: ignored, beforeExternalCall: beforeCall) {
+                switch reader.auditInventory(ignored: ignored, tolerating: unread, beforeExternalCall: beforeCall) {
                 case .failure(let failure): return failed(failure)
                 case .success(let value): inventory = value
                 }
-                guard inventory.ownerPids == owners else { return failed(.init(code: "cache_audit_owner_cohort_changed")) }
+                guard inventory.ownerPids == owners,
+                      Set(inventory.unavailableOwners.keys).isSubset(of: unavailable) else {
+                    return failed(.init(code: "cache_audit_owner_cohort_changed"))
+                }
                 var actual: Set<Int64> = []
+                // A window the cached world was completed without has no row to
+                // compare; the next full read admits it if it has become readable.
                 for handle in inventory.handles.sorted(by: { $0.windowId < $1.windowId }) where inventory.visibleWindowIds.contains(handle.windowId)
-                    && !inventory.ignoredWindowIds.contains(handle.windowId) {
+                    && !inventory.ignoredWindowIds.contains(handle.windowId) && !unread.contains(handle.windowId)
+                    && !unavailable.contains(handle.pid) {
                     if let failure = beforeCall() { return failed(failure) }
                     reads += 1; recordCost(enumerations, reads, displays)
                     let window: TargetedWindowObservation
@@ -133,9 +158,10 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                     case .success(let value): window = value
                     }
                     guard window.windowId == handle.windowId, window.pid == handle.pid else { return failed(.init(code: "cache_audit_read_identity_changed")) }
-                    let tileable: JSONValue = .object(["role": .string(window.role), "subrole": .string(window.subrole),
-                        "resizable": .bool(window.resizable), "app": .string(window.appName), "title": .string(window.title)])
-                    if !window.onscreen || window.minimized || !window.movable || !Autotile.tileable(tileable) { continue }
+                    let facts: JSONObject = ["role": .string(window.role), "subrole": .string(window.subrole),
+                        "resizable": .bool(window.resizable), "app": .string(window.appName), "title": .string(window.title)]
+                    let setAside = aside[window.windowId].flatMap { $0.pid == window.pid ? $0.reason : nil }
+                    if !Self.eligible(window, facts: facts, setAside: setAside) { continue }
                     guard actual.insert(window.windowId).inserted, let prior = retained[window.windowId],
                           prior.pid == window.pid, matches(prior.element, handle.element), let record = observed[window.windowId] else {
                         return failed(.init(code: "cache_audit_new_or_changed_identity"))
@@ -204,8 +230,10 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
          elementsMatch: @escaping @Sendable (AXUIElement, AXUIElement) -> Bool = { CFEqual($0, $1) },
          sessionAvailable: @escaping @Sendable () -> Bool = { true },
          sessionGeneration: @escaping @Sendable () -> UInt64 = { 0 },
-         displayTopologyReader: @escaping ProjectionDisplayTopologyRead = projectionReadDisplayTopology) {
+         displayTopologyReader: @escaping ProjectionDisplayTopologyRead = projectionReadDisplayTopology,
+         unreadableGraceNanos: UInt64 = ProjectionUnreadableWindows.graceNanos) {
         self.trusted = trusted
+        self.unreadable = ProjectionUnreadableWindows(graceNanos: unreadableGraceNanos)
         self.sessionAvailable = sessionAvailable
         self.sessionGeneration = sessionGeneration
         self.reader = reader
@@ -263,6 +291,10 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         ownerPids.removeAll()
         observedOwnerPids.removeAll()
         coveredWindowIds.removeAll()
+        isolatedOwners.removeAll()
+        isolatedDisplays.removeAll()
+        sampledWindowIds = nil
+        unreadThisSweep.removeAll()
         windowLifetimes.removeAll()
     }
 
@@ -290,6 +322,50 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         coveredWindowIds.remove(id)
         if focusId == id { focusId = nil }
     }
+
+    /// Whether a layout pass gave up on this exact window.
+    private func setAsideReason(windowId: Int64, pid: pid_t) -> String? {
+        setAside[windowId].flatMap { $0.pid == pid ? $0.reason : nil }
+    }
+
+    /// @canonical projection_window_eligible -- the one decision that a read window is
+    /// tiled: it can be moved, is on screen and not minimized, has a tileable shape and
+    /// has not been set aside. The cached row, the cache audit and the ignored-row
+    /// validation all ask here.
+    private static func eligible(_ window: TargetedWindowObservation, facts: JSONObject, setAside: String?) -> Bool {
+        window.movable && !window.minimized && window.onscreen && setAside == nil && Autotile.tileable(.object(facts))
+    }
+
+    /// Observation lane. Gives up on one window: its cached row stops being eligible
+    /// now, and every later read keeps it so. False when the window is not a cached
+    /// eligible window of that process, so a stale fault sets nothing aside.
+    func setWindowAside(windowId: Int64, pid: pid_t, reason: String) -> Bool {
+        guard var row = cachedWindows[windowId], row["pid"]?.intValue == Int64(pid),
+              row["eligible"]?.boolValue == true else { return false }
+        // A record for a window no row remains for has ended. A full record refuses
+        // a new entry; it never drops one whose window is still set aside.
+        setAside = setAside.filter { cachedWindows[$0.key] != nil }
+        guard setAside.count < Self.setAsideCapacity else { return false }
+        markAuditActivity()
+        setAside[windowId] = SetAside(pid: pid, reason: reason)
+        row["eligible"] = .bool(false); row["managed"] = .bool(false); row["set_aside"] = .string(reason)
+        cachedWindows[windowId] = row
+        if focusId == windowId { focusId = nil }
+        return true
+    }
+
+    /// Observation lane. An operator start tries every window again.
+    func clearSetAside() {
+        guard !setAside.isEmpty || !unreadable.aside.isEmpty else { unreadable.clear(); return }
+        markAuditActivity()
+        setAside.removeAll()
+        unreadable.clear()
+    }
+
+    /// Windows a full read is finishing without, in window-ID order.
+    var unreadableWindowIds: [Int64] { unreadable.aside.keys.sorted() }
+
+    var setAsideWindowIds: [Int64] { setAside.keys.sorted() }
 
     /// Resolves an already observed member without enumeration. Failure revokes
     /// authorization: no stale AX wrapper, recycled ID, or old context is used.
@@ -509,6 +585,8 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                 handles = handles.filter { $0.value.pid != terminated }
                 ownerPids.remove(terminated)
                 windowLifetimes = windowLifetimes.filter { $0.value.pid != terminated }
+                setAside = setAside.filter { $0.value.pid != terminated }
+                unreadable.ownerTerminated(terminated)
                 refreshedWorld = true
                 refreshWorld(request)
             } else if observerGeneration != request.observerGeneration, !handles.isEmpty || !ownerPids.isEmpty {
@@ -534,6 +612,9 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                 // A focused read cannot certify a failed inventory or restore
                 // lifetime authority after its lifecycle source was stopped.
                 error = worldFailure
+            } else if let event = request.accessibilityEvent, isolatedOwners[event.pid] != nil {
+                // A focus callback cannot restore lost lifecycle coverage.
+                if !event.isWorldObservation { focusId = nil }
             } else if let event = request.accessibilityEvent {
                 latestTargetObservation = [
                     "source_observer_generation": (event.sourceObserverGeneration
@@ -558,7 +639,12 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                             error = .init(code: "lifecycle_notification_identity_mismatch")
                         } else if event.kind == .focusedWindowDestroyed {
                             retireWindow(id)
+                            setAside.removeValue(forKey: id)
+                            unreadable.forget(id)
+                            unreadThisSweep.remove(id)
+                            sampledWindowIds?.remove(id)
                         } else if var record = cachedWindows[id] {
+                            sampledWindowIds?.remove(id)
                             record["minimized"] = .bool(true)
                             record["eligible"] = .bool(false)
                             record["managed"] = .bool(false)
@@ -582,6 +668,8 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             } else if request.reason == "ax_observer_degraded" {
                 focusId = nil
                 error = .init(code: "ax_observer_degraded")
+            } else if let application = request.application, isolatedOwners[application.pid] != nil {
+                focusId = nil
             } else if let application = request.application {
                 switch reader.focusedElement(pid: application.pid) {
                 case .failure(let failure): focusId = nil; error = failure
@@ -607,6 +695,16 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         return snapshot(request, focus: focus, error: error, started: started, session: session)
     }
 
+    /// One activity-triggered check. Compare like-for-like CG membership,
+    /// including attached and ignored rows. AX callbacks already applied to
+    /// the cache update the expected set; a discrepancy only asks for a sweep.
+    func windowListChanged() -> Bool {
+        guard sessionAvailable(), trusted(), worldComplete, worldObservationActive,
+              let expected = sampledWindowIds, let current = reader.visibleDesktopWindowIds(),
+              sessionAvailable(), trusted() else { return false }
+        return expected != current
+    }
+
     /// The window server reports a window joining or leaving a Space, including a
     /// Mission Control move that raises no AX or workspace event. A cached window
     /// now on another Space owes a sweep; one on no Space was destroyed, which the
@@ -617,6 +715,9 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         // A visible window the last read could not classify has no AX lifetime to
         // end it. Its own join/leave notification is the one event that can.
         if !worldComplete { return worldFailure?.unresolvedWindowIds.contains(windowId) == true }
+        // A window the read is finishing without has no AX lifetime either. Leaving
+        // every Space is how it closes, and the sweep ends its record.
+        if unreadable.aside[windowId] != nil { return !spaces.occupiesSpace(windowId: windowId) }
         guard worldObservationActive,
               let row = cachedWindows[windowId], row["space_identity_available"]?.boolValue == true else { return false }
         switch spaces.context(windowId: windowId) {
@@ -627,8 +728,24 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         }
     }
 
+    /// A read that has just decided to leave a window out reads once more at once,
+    /// now without it, so the world completes in the same capture.
     private func refreshWorld(_ request: ProjectionSnapshotRequest) {
-        guard sessionAvailable() else { sessionUnavailable(); return }
+        if readWorld(request) { _ = readWorld(request) }
+    }
+
+    /// One full read. True when it failed and, on that evidence, a window is newly
+    /// left out of the next read (`ProjectionUnreadableWindows`).
+    private func readWorld(_ request: ProjectionSnapshotRequest) -> Bool {
+        guard sessionAvailable() else { sessionUnavailable(); return false }
+        let tolerated = unreadable.tolerated
+        isolatedOwners.removeAll()
+        isolatedDisplays.removeAll()
+        sampledWindowIds = nil
+        unreadThisSweep.removeAll()
+        var blamed: [Int64: ProjectionUnreadableWindows.Entry] = [:]
+        var skipped: Set<Int64> = []
+        var unlisted: Set<Int64> = []
         worldComplete = false
         worldFailure = nil
         let priorHandles = handles
@@ -640,7 +757,9 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         switch reader.inventory(enrollOwners: { [self] owners in
             guard sessionAvailable() else { return .failure(.init(code: "session_locked")) }
             guard let worldObserver else { return .failure(.init(code: "world_lifecycle_observer_unavailable")) }
-            if worldObservationActive, owners == observedOwnerPids { return .success(()) }
+            if worldObservationActive, owners == observedOwnerPids {
+                return worldObserver.retryOwners(generation: worldObserverGeneration)
+            }
             revokeWorldObservation(.init(code: "world_observation_membership_changed"), generation: request.observerGeneration)
             worldFailure = nil
             worldEventLock.lock()
@@ -650,11 +769,26 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             let result = worldObserver.begin(ownerPids: owners, generation: worldObserverGeneration)
             if case .success = result { observedOwnerPids = owners }
             return result
-        }) {
+        }, tolerating: tolerated) {
         case .failure(let failure):
             revokeWorldObservation(failure, generation: request.observerGeneration)
-            return
+            // Only a visible window AX did not list is named here, with its owner.
+            let reason = String(failure.code.prefix { $0 != ":" })
+            return unreadable.failed(failure.unresolvedOwners.mapValues { .init(pid: $0.pid, app: $0.name, reason: reason) },
+                                     now: DispatchTime.now().uptimeNanoseconds)
         case .success(let inventory):
+            sampledWindowIds = inventory.sampledOwners.map { Set($0.keys) }
+            isolatedOwners = inventory.unavailableOwners.merging(worldObserver?.unavailableOwners ?? [:]) { first, _ in first }
+            unlisted = Set(inventory.unreadWindows.keys)
+            for (id, owner) in inventory.unreadWindows where unreadable.aside[id]?.pid != owner.pid {
+                if unreadable.aside[id] != nil { unreadable.forget(id) }
+                guard id > 0, owner.pid > 0, inventory.sampledOwners?[id] == owner.pid else {
+                    revokeWorldObservation(.init(code: "unreadable_window_owner_changed", unresolvedWindowIds: [id]),
+                                           generation: request.observerGeneration)
+                    return false
+                }
+                blamed[id] = .init(pid: owner.pid, app: owner.name, reason: "world_visible_window_set_incomplete")
+            }
             let presentIds = Set(inventory.handles.map(\.windowId))
             // A recovery survivor needs an actual retained handle and uninterrupted
             // lifecycle coverage. Matching PID/ID alone never preserves a token.
@@ -668,15 +802,31 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             }
             ownerPids = inventory.ownerPids
             for handle in inventory.handles {
-                guard sessionAvailable() else { sessionUnavailable(); return }
+                guard sessionAvailable() else { sessionUnavailable(); return false }
+                if isolatedOwners[handle.pid] != nil {
+                    retireWindow(handle.windowId)
+                    skipped.insert(handle.windowId)
+                    continue
+                }
                 handles[handle.windowId] = handle
                 targetedReads += 1
                 let read = reader.read(element: handle.element, pid: handle.pid, expectedWindowId: handle.windowId)
-                guard sessionAvailable() else { sessionUnavailable(); return }
+                guard sessionAvailable() else { sessionUnavailable(); return false }
                 switch read {
                 case .failure(let failure):
                     retireWindow(handle.windowId)
-                    worldFailure = worldFailure ?? failure
+                    // A listed window whose read keeps failing is the same case as an
+                    // unlisted one: once left out, its failure no longer fails the read.
+                    if tolerated.contains(handle.windowId), unreadable.aside[handle.windowId]?.pid == handle.pid {
+                        skipped.insert(handle.windowId)
+                        continue
+                    }
+                    if unreadable.aside[handle.windowId] != nil { unreadable.forget(handle.windowId) }
+                    blamed[handle.windowId] = .init(pid: handle.pid, app: inventory.ownerNames[handle.pid] ?? "",
+                        reason: String(failure.code.prefix { $0 != ":" }))
+                    if inventory.sampledOwners?[handle.windowId] == handle.pid, handle.pid > 0 {
+                        skipped.insert(handle.windowId)
+                    } else { worldFailure = worldFailure ?? failure }
                 case .success(let window):
                     guard window.windowId == handle.windowId, window.pid == handle.pid else {
                         retireWindow(handle.windowId)
@@ -686,15 +836,20 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                     switch windowObject(window, request: request, appName: "") {
                     case .failure(let failure):
                         retireWindow(handle.windowId)
+                        if let display = failure.unavailableDisplay, !display.isEmpty {
+                            isolatedDisplays[display] = failure.code
+                            skipped.insert(handle.windowId)
+                            continue
+                        }
                         worldFailure = worldFailure ?? failure
                     case .success(let object): cachedWindows[window.windowId] = object
                     }
                 }
             }
-            let unresolved = inventory.visibleWindowIds.subtracting(Set(cachedWindows.keys))
+            let unresolved = inventory.visibleWindowIds.subtracting(Set(cachedWindows.keys)).subtracting(skipped)
             guard unresolved.isEmpty else {
                 worldFailure = worldFailure ?? .init(code: "world_visible_window_set_incomplete", unresolvedWindowIds: unresolved)
-                return
+                return unreadable.failed(blamed, now: DispatchTime.now().uptimeNanoseconds)
             }
             rebindWorldObserver(generation: request.observerGeneration)
         }
@@ -702,6 +857,15 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         if cachedTopology.isEmpty {
             revokeWorldObservation(.init(code: "world_display_topology_unavailable"), generation: request.observerGeneration)
         }
+        guard worldComplete else { return unreadable.failed(blamed, now: DispatchTime.now().uptimeNanoseconds) }
+        // What this read still could not read stays left out. Anything else tracked
+        // ends only when it is on no Space: absence from the visible set is not that.
+        let unread = unlisted.union(skipped)
+        _ = unreadable.failed(blamed, now: DispatchTime.now().uptimeNanoseconds)
+        unreadThisSweep = unread.intersection(unreadable.tolerated).union(blamed.keys)
+        unreadable.completed(gone: unreadable.tracked.subtracting(unread).filter { !spaces.occupiesSpace(windowId: $0) })
+        unreadable.trim(live: Set(cachedWindows.keys).union(handles.keys))
+        return false
     }
 
     private func rebaselineWorld(_ request: ProjectionSnapshotRequest) {
@@ -767,7 +931,12 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         switch worldObserver.replace(inventory: inventory, generation: worldObserverGeneration) {
         case .failure(let failure): revokeWorldObservation(failure, generation: generation)
         case .success:
-            coveredWindowIds.formUnion(handles.keys)
+            isolatedOwners.merge(worldObserver.unavailableOwners) { first, _ in first }
+            if !isolatedOwners.isEmpty {
+                let lost = handles.values.filter { isolatedOwners[$0.pid] != nil }.map(\.windowId)
+                for id in lost { retireWindow(id) }
+            }
+            coveredWindowIds = Set(handles.keys)
             worldComplete = worldFailure == nil
         }
         for id in cachedWindows.keys {
@@ -794,11 +963,13 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         latestTargetObservation["ignored_retained_cohort_validation_performed"] = .bool(true)
         let ignored = retired.compactMap { handles[$0] }
         let inventory: ProjectionWindowInventory
-        switch reader.auditInventory(ignored: ignored, beforeExternalCall: guardRead) {
+        let unread = unreadable.tolerated.union(unreadThisSweep)
+        switch reader.auditInventory(ignored: ignored, tolerating: unread, beforeExternalCall: guardRead) {
         case .failure(let failure): return .failure(failure)
         case .success(let value): inventory = value
         }
         guard inventory.ownerPids == ownerPids, ownerPids == observedOwnerPids, retired.isDisjoint(with: inventory.visibleWindowIds),
+              Set(inventory.unavailableOwners.keys).isSubset(of: isolatedOwners.keys),
               Set(inventory.handles.map(\.windowId)).count == inventory.handles.count,
               inventory.handles.allSatisfy({ $0.windowId > 0 && $0.pid > 0 && !retired.contains($0.windowId) }) else {
             return .failure(.init(code: "ignored_retained_inventory_owner_or_alias_changed"))
@@ -813,7 +984,7 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             && row["onscreen"]?.boolValue == true && row["space_visible"]?.boolValue == true }.keys)
         var actual: Set<Int64> = []
         var newIgnored: [(ProjectionWindowHandle, TargetedWindowObservation)] = []
-        for fresh in inventory.handles {
+        for fresh in inventory.handles where !unread.contains(fresh.windowId) && isolatedOwners[fresh.pid] == nil {
             if let failure = guardRead() { return .failure(failure) }
             let window: TargetedWindowObservation
             targetedReads += 1
@@ -840,8 +1011,7 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                 newIgnored.append((fresh, window))
             }
             let facts = windowFacts(window, appName: cachedWindows[window.windowId]?["app"]?.stringValue ?? "")
-            let eligible = window.movable && !window.minimized && window.onscreen && Autotile.tileable(.object(facts))
-            guard eligible else { continue }
+            guard Self.eligible(window, facts: facts, setAside: setAsideReason(windowId: window.windowId, pid: window.pid)) else { continue }
             let context: ProjectionSpaceContext
             if let failure = guardRead() { return .failure(failure) }
             switch spaces.context(windowId: window.windowId) {
@@ -884,6 +1054,13 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         guard sessionAvailable() else { sessionUnavailable(); return worldFailure }
         switch read {
         case .failure(let failure):
+            // A window the full read is finishing without stays unreadable when it
+            // is the focused one. It has no row to retire and holds no focus.
+            if let id = expectedId ?? element.flatMap({ reader.windowId(of: $0) }),
+               unreadable.aside[id] != nil || unreadThisSweep.contains(id) {
+                if becomesFocus { focusId = nil }
+                return nil
+            }
             if let expectedId { retireWindow(expectedId) }
             worldComplete = false
             worldFailure = failure
@@ -896,6 +1073,17 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
                 worldFailure = .init(code: "ax_notification_identity_mismatch")
                 focusId = nil
                 return worldFailure
+            }
+            // A window a full read reported unlisted is admitted only by a full read
+            // that lists it, or by its own creation event. A focus read that happens
+            // to reach it builds no row: that row could never be resolved, and it
+            // would mark the window as one that may hold a tile.
+            if handles[window.windowId] == nil,
+               !(request.accessibilityEvent?.isWorldObservation == true && request.accessibilityEvent?.kind == .windowCreated),
+               unreadThisSweep.contains(window.windowId) || unreadable.tracks(window.windowId)
+                    || worldFailure?.unresolvedWindowIds.contains(window.windowId) == true {
+                if becomesFocus { focusId = nil }
+                return nil
             }
             var retainedCanonical: ProjectionWindowHandle?
             if let prior = handles[window.windowId] {
@@ -920,13 +1108,20 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             switch windowObject(window, request: request, appName: request.application?.pid == pid ? request.application?.name ?? "" : "") {
             case .failure(let failure):
                 retireWindow(window.windowId)
+                if let display = failure.unavailableDisplay, isolatedDisplays[display] != nil {
+                    if becomesFocus { focusId = nil }
+                    return nil
+                }
                 worldComplete = false
                 worldFailure = failure
                 if becomesFocus || focusId == window.windowId { focusId = nil }
                 return failure
             case .success(let object):
                 cachedWindows[window.windowId] = object
+                unreadThisSweep.remove(window.windowId)
                 if let event = request.accessibilityEvent {
+                    if window.onscreen && !window.minimized { sampledWindowIds?.insert(window.windowId) }
+                    else { sampledWindowIds?.remove(window.windowId) }
                     if event.isWorldObservation, event.kind == .windowCreated {
                         coveredWindowIds.insert(window.windowId)
                     }
@@ -959,10 +1154,11 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             ?? request.accessibilityEvent?.generation ?? worldObserverGeneration))
         object["window_generation"] = .int(Int64(clamping: windowLifetimes[window.windowId]!.generation))
         object["registration_generation"] = .int(Int64(clamping: request.accessibilityEvent?.windowGeneration ?? 0))
-        let eligible = window.movable && !window.minimized && window.onscreen
-            && Autotile.tileable(.object(object))
+        let aside = setAsideReason(windowId: window.windowId, pid: window.pid)
+        let eligible = Self.eligible(window, facts: object, setAside: aside)
         object["eligible"] = .bool(eligible)
         object["managed"] = .bool(eligible)
+        if let aside { object["set_aside"] = .string(aside) }
         switch spaces.context(windowId: window.windowId) {
         case .failure(let failure):
             if eligible { return .failure(failure) }
@@ -977,6 +1173,8 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             object["space_identity_available"] = .bool(true)
         }
         object["observed_uptime_ns"] = .int(Int64(clamping: DispatchTime.now().uptimeNanoseconds))
+        // Rows eligible for a tile need checkpoint protection on a later failed read.
+        unreadable.read(window.windowId, holdsTile: eligible)
         return .success(object)
     }
 
@@ -1026,9 +1224,59 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             activeContext = .null
             contexts = []
         }
+        // Publish one consistent desktop. A display is present in all four
+        // authorizing views (geometry, Space, window rows and focus) or none.
+        // Keep the unfiltered cache on this lane for lifecycle and audit reads.
+        var topology = cachedTopology
+        var windows = cachedWindows.keys.sorted().compactMap { cachedWindows[$0].map(JSONValue.object) }
+        var excluded = isolatedDisplays
+        var incomplete = worldFailure
+        let contextDisplays = Set(contexts.compactMap { $0.at(path: "display_id")?.stringValue })
+        let displayNames = Set(cachedTopology.compactMap { $0.at(path: "display_id")?.stringValue })
+        if worldComplete, !contextDisplays.isDisjoint(with: displayNames) {
+            for display in cachedTopology {
+                guard let id = display.at(path: "display_id")?.stringValue else { continue }
+                if display.at(path: "usable_frame_known") != .bool(true) {
+                    excluded[id] = "display_usable_frame_unknown"
+                } else if !contextDisplays.contains(id) {
+                    excluded[id] = excluded[id] ?? "independent_current_display_space_unavailable"
+                }
+            }
+        }
+        if worldComplete, !excluded.isEmpty {
+            let allowed = displayNames.intersection(contextDisplays).subtracting(excluded.keys)
+            if allowed.isEmpty || !Set(excluded.keys).isSubset(of: displayNames) {
+                if let display = excluded.keys.sorted().first, let cause = excluded[display] {
+                    incomplete = .init(code: "\(cause):display=\(display)")
+                }
+            } else {
+                func admitted(_ row: JSONValue) -> Bool {
+                    row.at(path: "display_id")?.stringValue.map { allowed.contains($0) } ?? false
+                }
+                topology = topology.filter(admitted)
+                contexts = contexts.filter(admitted)
+                windows = windows.filter(admitted)
+                if !admitted(focus) { focus = .null; activeContext = .null }
+            }
+        }
+        if worldComplete && contexts.isEmpty { incomplete = .init(code: "independent_current_display_space_unavailable") }
+        if worldComplete && !trusted() { incomplete = .init(code: "ax_untrusted") }
+        let partial = !excluded.isEmpty || !isolatedOwners.isEmpty || !unreadThisSweep.isEmpty
+        if worldComplete && partial {
+            if focus == .null { activeContext = .null }
+            // No partial capture can stand in for an observed empty layout.
+            if !windows.contains(where: { $0.isLiveEnabledWindow }) {
+                incomplete = incomplete ?? .init(code: "partial_observation_without_tileable_window")
+            }
+        }
+        if incomplete != nil {
+            error = error ?? incomplete
+            focus = .null
+            activeContext = .null
+        }
         var observation: JSONObject = [
             "ready": .bool(error == nil), "failure_code": error.map { .string($0.code) } ?? .null,
-            "world_complete": .bool(worldComplete), "world_failure_code": worldFailure.map { .string($0.code) } ?? .null,
+            "world_complete": .bool(worldComplete && incomplete == nil), "world_failure_code": incomplete.map { .string($0.code) } ?? .null,
             "reason": .string(request.reason), "inventory_is_cached": .bool(request.reason != "world_seed"),
             "full_enumeration_count": .int(fullEnumerations), "targeted_read_count": .int(targetedReads),
             "effect_handle_refresh_count": .int(effectHandleRefreshes),
@@ -1048,9 +1296,25 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
             "target_window_id": .null, "target_receipt_uptime_ns": .null,
             "target_read_completed_uptime_ns": .null, "target_read_performed": .bool(false), "target_kind": .null,
         ]
+        observation["unreadable_windows"] = .array(unreadable.published)
+        observation["unreadable_pending"] = unreadable.pending
+        let missing = unreadThisSweep.sorted()
+        observation["isolated_window_ids"] = .array(missing.map(JSONValue.int))
+        observation["isolated_prior_tile_ids"] = .array(missing.filter(unreadable.wasRead).map(JSONValue.int))
+        observation["isolated_pids"] = .array(isolatedOwners.keys.sorted().map { .int(Int64($0)) })
+        observation["isolated_display_ids"] = .array(cachedTopology.compactMap { display in
+            guard let id = display.at(path: "display_id")?.stringValue, excluded[id] != nil else { return nil }
+            return display.at(path: "id")
+        })
+        let appFailures: [JSONValue] = isolatedOwners.sorted { $0.key < $1.key }.map { pid, cause in
+            .object(["pid": .int(Int64(pid)), "reason": .string(cause)])
+        }
+        let displayFailures: [JSONValue] = excluded.sorted { $0.key < $1.key }.map { display, cause in
+            .object(["display_id": .string(display), "reason": .string(cause)])
+        }
+        observation["isolation_failures"] = .array(appFailures + displayFailures)
         for (key, value) in latestTargetObservation { observation[key] = value }
         return ProjectionWorldSnapshot(windowsOnscreen: count, focus: focus, observation: observation,
-           windows: cachedWindows.keys.sorted().compactMap { cachedWindows[$0].map(JSONValue.object) },
-           topology: cachedTopology, activeContext: activeContext, spaceContexts: contexts)
+           windows: windows, topology: topology, activeContext: activeContext, spaceContexts: contexts)
     }
 }

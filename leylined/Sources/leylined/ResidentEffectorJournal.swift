@@ -37,6 +37,26 @@ final class ResidentEffectorFileJournal: ResidentEffectorJournal, @unchecked Sen
         guard fsync(fd) == 0 else { throw ResidentEffectorJournalError.unavailable(operation: "fsync", path: path, errno: errno) }
     }
 
+    /// Read-only recovery alone cannot prove that the next checkpoint can
+    /// be written. Open and sync the same private append target, without adding
+    /// a record, truncating it, or repairing corrupt bytes.
+    func writableIdentity() throws -> String {
+        lock.lock(); defer { lock.unlock() }
+        let parent = try privateParent(create: true)
+        defer { close(parent) }
+        let fd = openat(parent, (path as NSString).lastPathComponent,
+            O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600))
+        guard fd >= 0 else { throw ResidentEffectorJournalError.unavailable(operation: "open", path: path, errno: errno) }
+        defer { close(fd) }
+        try ResidentPrivateFiles.validateRegular(fd, path: path)
+        guard fsync(fd) == 0 else { throw ResidentEffectorJournalError.unavailable(operation: "fsync", path: path, errno: errno) }
+        var facts = stat()
+        guard fstat(fd, &facts) == 0 else {
+            throw ResidentEffectorJournalError.unavailable(operation: "stat", path: path, errno: errno)
+        }
+        return "\(facts.st_dev):\(facts.st_ino):\(facts.st_size):\(facts.st_ctimespec.tv_sec):\(facts.st_ctimespec.tv_nsec)"
+    }
+
     /// Caller owns an exclusive maintenance epoch and has received all writer
     /// ACKs. Preserve the complete prior journal; no old IO may append afterward.
     func quarantineAndReset(check: @Sendable () throws -> Void) throws -> String? {

@@ -622,11 +622,13 @@ extension Arrangement {
                 let currentMembers = cell.binding.at(path: "contents")?.arrayValue ?? [cell.binding]
                 let floors = Dictionary(uniqueKeysWithValues: currentMembers.compactMap { member -> (Int64, JSONValue)? in
                     guard let id = member.at(path: "window_id")?.intValue else { return nil }
-                    return (id, member.at(path: "min_size") ?? .object([:]))
+                    return (id, member.at(path: "min_size") ?? .null)
                 })
-                // A current member's floor (or {} when it has none) replaces whatever the saved structure recorded.
+                // Absent floors stay absent across a restore: an empty object would dirty the next plan.
                 let stampFloor: (inout JSONObject) -> Void = { record in
-                    if let id = record["window_id"]?.intValue, let floor = floors[id] { record["min_size"] = floor }
+                    guard let id = record["window_id"]?.intValue, let floor = floors[id] else { return }
+                    if floor == .null || floor.objectValue?.isEmpty == true { record.removeValue(forKey: "min_size") }
+                    else { record["min_size"] = floor }
                 }
                 let restored = mapBindingTree(transformedOwnerBag(saved, from: oldCanvas, to: cell.frame),
                                               binding: stampFloor, member: stampFloor)

@@ -37,9 +37,33 @@ private final class CacheAuditFixture: TargetedProjectionWindowReading, Projecti
         }
     }
     var supportsCacheAudit: Bool { true }
+    /// Visible windows the application does not list.
+    var unlisted: Set<Int64> = []
+    var auditTolerations: [Set<Int64>] = []
+    private func leavingOut(_ inventory: ProjectionWindowInventory, tolerating: Set<Int64>)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        let owners = Dictionary(uniqueKeysWithValues: unlisted.map { ($0, ProjectionWindowOwner(pid: 222, name: "Panel")) })
+        let split = projectionSplitUnresolvedWindows(unlisted, tolerated: tolerating, owners: owners)
+        guard split.required.isEmpty else {
+            return .failure(.init(code: "world_visible_window_set_incomplete:fixture", unresolvedWindowIds: split.required,
+                                  unresolvedOwners: owners.filter { split.required.contains($0.key) }))
+        }
+        return .success(.init(handles: inventory.handles, visibleWindowIds: inventory.visibleWindowIds, ownerPids: inventory.ownerPids,
+                              ignoredWindowIds: inventory.ignoredWindowIds, unreadWindows: split.left))
+    }
     func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>) -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        inventory(enrollOwners: enrollOwners, tolerating: [])
+    }
+    func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>, tolerating: Set<Int64>)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
         if case .failure(let failure) = enrollOwners([111]) { return .failure(failure) }
-        condition.lock(); inventories += 1; let result = inventoryLocked(audit: false); condition.unlock(); return .success(result)
+        condition.lock(); inventories += 1; let result = inventoryLocked(audit: false); condition.unlock()
+        return leavingOut(result, tolerating: tolerating)
+    }
+    func auditInventory(ignored: [ProjectionWindowHandle], tolerating: Set<Int64>, beforeExternalCall: @escaping ProjectionAuditGuard)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        condition.lock(); auditTolerations.append(tolerating); condition.unlock()
+        return auditInventory(ignored: ignored, beforeExternalCall: beforeExternalCall).flatMap { leavingOut($0, tolerating: tolerating) }
     }
     private func inventoryLocked(audit: Bool) -> ProjectionWindowInventory {
         var selected = Array(handles.values)
@@ -64,12 +88,17 @@ private final class CacheAuditFixture: TargetedProjectionWindowReading, Projecti
     func auditRead(handle: ProjectionWindowHandle, beforeExternalCall: @escaping ProjectionAuditGuard) -> Result<TargetedWindowObservation, ProjectionObservationFailure> {
         if let failure = beforeExternalCall() { return .failure(failure) }
         condition.lock(); defer { condition.unlock() }; auditReadIds.append(handle.windowId)
-        if mode == "read_failure" { return .failure(.init(code: "fixture_audit_unavailable")) }
+        if mode == "read_failure" || unreadableIds.contains(handle.windowId) { return .failure(.init(code: "fixture_audit_unavailable")) }
         return .success(records[handle.windowId] ?? .init(windowId: handle.windowId, pid: 111, frame: Frame(x: 0, y: 0, w: 280, h: 180),
             role: "AXWindow", subrole: "AXStandardWindow", title: "Extra", resizable: true, movable: true, minimized: false, onscreen: true))
     }
     func focusedElement(pid: pid_t) -> Result<AXUIElement?, ProjectionObservationFailure> { .success(handles[1000]!.element) }
-    func read(element: AXUIElement?, pid: pid_t, expectedWindowId: Int64?) -> Result<TargetedWindowObservation, ProjectionObservationFailure> { .success(records[expectedWindowId ?? 1000]!) }
+    /// Listed windows whose read always fails, in the full read and in the audit.
+    var unreadableIds: Set<Int64> = []
+    func read(element: AXUIElement?, pid: pid_t, expectedWindowId: Int64?) -> Result<TargetedWindowObservation, ProjectionObservationFailure> {
+        if let id = expectedWindowId, unreadableIds.contains(id) { return .failure(.init(code: "ax_attribute_read_failed:AXMinimized:-25205")) }
+        return .success(records[expectedWindowId ?? 1000]!)
+    }
     func rebaseline() -> Result<Void, ProjectionObservationFailure> { .success(()) }
     func context(windowId: Int64) -> Result<ProjectionSpaceContext, ProjectionObservationFailure> {
         condition.lock(); let changed = mode == "space_changed"; condition.unlock()
@@ -119,8 +148,15 @@ private final class CacheAuditRig {
     let snapshot: TargetedProjectionSnapshot
     let feed: ProjectionInputFeed
     let audit: ProjectionCacheIntegrityAudit
-    init() {
+    init(unlisted: Set<Int64> = [], unreadable: Set<Int64> = [], unreadableGraceNanos: UInt64 = ProjectionUnreadableWindows.graceNanos) {
         let data = data
+        data.unlisted = unlisted
+        data.unreadableIds = unreadable
+        for id in unreadable {
+            data.handles[id] = .init(element: AXUIElementCreateApplication(111), pid: 111, windowId: id)
+            data.records[id] = .init(windowId: id, pid: 111, frame: Frame(x: 0, y: 900, w: 280, h: 180), role: "AXWindow",
+                subrole: "AXStandardWindow", title: "Odd", resizable: true, movable: true, minimized: false, onscreen: true)
+        }
         snapshot = TargetedProjectionSnapshot(trusted: { data.live }, reader: data, spaces: data,
             worldObserver: CacheAuditWorldFixture(data), identityIsCurrent: { _ in true },
             elementsMatch: { ObjectIdentifier($0) == ObjectIdentifier($1) }, sessionAvailable: { data.live }, sessionGeneration: { data.session },
@@ -128,7 +164,7 @@ private final class CacheAuditRig {
                 if let failure = guardCall() { return .failure(failure) }
                 data.condition.lock(); let changed = data.mode == "topology_changed"; data.condition.unlock()
                 return .success(changed ? [] : data.topology)
-            })
+            }, unreadableGraceNanos: unreadableGraceNanos)
         let snapshot = snapshot
         feed = ProjectionInputFeed(observer: data, captureTargeted: { request in data.captures.append(request.reason); return snapshot.capture(request) },
             executeOnObservationLane: { data.enqueue($0) }, recoverySessionGeneration: { data.session }, recoveryObservationEpoch: { data.epoch },
@@ -166,6 +202,45 @@ func runCacheIntegrityAuditScenarios(test: inout SelfTest) {
         && auditTotal.observation["cache_audit_enumeration_count"]?.intValue == 1 && auditTotal.observation["cache_audit_targeted_read_count"]?.intValue == 20,
         "cache-audit/actual-audit-cost-is-counted-in-total-and-separate-enumeration-read-counters")
     clean.finish()
+    // A window the layout gave up on is outside the managed set on both sides of the
+    // comparison: the audit stays clean and asks for no recovery.
+    let aside = CacheAuditRig()
+    let setAside = aside.snapshot.setWindowAside(windowId: 1003, pid: 111, reason: "targeted_evidence_timeout")
+    _ = aside.request(); _ = aside.data.drainOne()
+    test.check(setAside && aside.data.auditReadIds.count == 20
+        && aside.data.deltas.last?["cache_integrity"]?.at(path: "status")?.stringValue == "clean"
+        && aside.data.deltas.last?["cache_audit_requires_recovery"] == .bool(false)
+        && !aside.data.captures.contains("explicit_recovery"),
+        "cache-audit/a-window-set-aside-is-not-a-changed-managed-set")
+    aside.finish()
+    // A visible window the cached world was completed without is left out of the
+    // audit's own read too: it is neither a missing nor an extra window.
+    let panel: Int64 = 9_500
+    let unread = CacheAuditRig(unlisted: [panel], unreadableGraceNanos: 0)
+    let waiting = unread.snapshot.unreadableWindowIds.isEmpty && !unread.request()
+    for _ in 0..<2 { unread.feed.unsettledRecovery(frontmost: .init(pid: 111, name: "Fixture")) }
+    let recoveries = unread.data.captures.filter { $0 == "explicit_recovery" }.count
+    let admitted = unread.request(); _ = unread.data.drainOne()
+    test.check(waiting && unread.snapshot.unreadableWindowIds == [panel] && admitted && unread.data.auditTolerations.last == [panel]
+        && unread.data.auditReadIds.count == 20
+        && unread.data.deltas.last?["cache_integrity"]?.at(path: "status")?.stringValue == "clean"
+        && unread.data.deltas.last?["cache_audit_requires_recovery"] == .bool(false)
+        && unread.data.captures.filter { $0 == "explicit_recovery" }.count == recoveries,
+        "cache-audit/a-window-the-read-finished-without-is-not-a-changed-window-set")
+    unread.finish()
+    // The same for a window the application lists whose read always fails: the audit
+    // lists it too and must not read it, or it would fail the audit every time.
+    let odd: Int64 = 1_021
+    let listed = CacheAuditRig(unreadable: [odd], unreadableGraceNanos: 0)
+    for _ in 0..<2 { listed.feed.unsettledRecovery(frontmost: .init(pid: 111, name: "Fixture")) }
+    let listedRecoveries = listed.data.captures.filter { $0 == "explicit_recovery" }.count
+    let listedAdmitted = listed.request(); _ = listed.data.drainOne()
+    test.check(listed.snapshot.unreadableWindowIds == [odd] && listedAdmitted && listed.data.auditTolerations.last == [odd]
+        && listed.data.auditReadIds.count == 20 && !listed.data.auditReadIds.contains(odd)
+        && listed.data.deltas.last?["cache_integrity"]?.at(path: "status")?.stringValue == "clean"
+        && listed.data.captures.filter { $0 == "explicit_recovery" }.count == listedRecoveries,
+        "cache-audit/a-listed-window-the-read-finished-without-is-not-read-by-the-audit")
+    listed.finish()
     for mode in ["missing", "extra", "changed_id", "alias", "duplicate", "read_failure", "space_changed", "topology_changed"] {
         let rig = CacheAuditRig(); rig.data.mode = mode
         _ = rig.request(); _ = rig.data.drainOne()

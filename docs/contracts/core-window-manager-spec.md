@@ -1,6 +1,6 @@
 # Core window-manager contract
 
-Leyline 1.0.10 manages eligible tiled windows, borders, move previews and controls
+Leyline 1.1.0 manages eligible tiled windows, borders, move previews and controls
 in one native `leylined` resident. On-demand CLI clients and the independent
 Finder Recovery app do not own layout authority.
 
@@ -16,14 +16,19 @@ epoch and Space/display context. Titles and application labels cannot establish
 identity. Every request retains its admission receipt, request ID, generation and
 target context. Stale completions cannot mutate newer authority or revive a mode.
 
-A complete observed world is required before membership authoring. Missing or
-partial observation is unavailable, never an empty desktop. Only identifiable,
-enabled visible ordinary desktop Spaces receive current layout effects. Inactive
-and OFF partitions retain their saved state without background authoring. A
-display whose current Space is an identified native full-screen Space is an exact,
-never-enabled context: its saved desktop partition stays dormant like an OFF Space
-and the other displays plan independently. A current Space the Space baseline has
-not identified is unavailable for every display until the next Space read.
+A layout needs complete evidence for its managed scope. A partial read can
+never authorize an empty layout. The observer may isolate a named application,
+window, display or Space only when it can independently verify the remaining
+scope. An excluded display must be absent from geometry, Space contexts, window
+rows and focus together. Missing or ambiguous identity outside that boundary
+keeps the desktop waiting. Only identifiable, enabled visible ordinary desktop
+Spaces receive layout effects. Inactive, OFF, isolated and native full-screen
+partitions keep their saved state without background authoring.
+
+This contract states when Leyline must not act. When it must act again, and what
+may stop it, is set by [convergence and recovery](convergence-and-recovery.md).
+Where the behavior described here falls short of those expectations, that document
+lists the gap.
 
 ## Automatic layout
 

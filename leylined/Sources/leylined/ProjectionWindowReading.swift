@@ -106,14 +106,27 @@ func liveProjectionAXWindowIdentityResult(_ element: AXUIElement,
     return .success(ProjectionAXWindowIdentity(windowId: windowId, pid: pid))
 }
 
+/// The process the window server names as a window's owner.
+struct ProjectionWindowOwner: Equatable, Sendable {
+    let pid: pid_t
+    let name: String
+}
+
 struct ProjectionObservationFailure: Error, Equatable, Sendable {
     let code: String
     /// Visible window-server IDs this failure could not classify. A window that
     /// never had an AX row ends without an AX event, so its window-server
     /// Space notification is the only evidence that can retire the failure.
     let unresolvedWindowIds: Set<Int64>
-    init(code: String, unresolvedWindowIds: Set<Int64> = []) {
-        self.code = code; self.unresolvedWindowIds = unresolvedWindowIds
+    /// Who owns those windows, where the window server said. Evidence for
+    /// `ProjectionUnreadableWindows`; a failure without it blames no window.
+    let unresolvedOwners: [Int64: ProjectionWindowOwner]
+    /// The window server can identify this display even when its Space is unknown.
+    let unavailableDisplay: String?
+    init(code: String, unresolvedWindowIds: Set<Int64> = [], unresolvedOwners: [Int64: ProjectionWindowOwner] = [:],
+         unavailableDisplay: String? = nil) {
+        self.unavailableDisplay = unavailableDisplay
+        self.code = code; self.unresolvedWindowIds = unresolvedWindowIds; self.unresolvedOwners = unresolvedOwners
     }
 }
 
@@ -208,27 +221,54 @@ struct ProjectionWindowInventory: Sendable {
     let visibleWindowIds: Set<Int64>
     let ownerPids: Set<pid_t>
     let ignoredWindowIds: Set<Int64>
-    init(handles: [ProjectionWindowHandle], visibleWindowIds: Set<Int64>, ownerPids: Set<pid_t>, ignoredWindowIds: Set<Int64> = []) {
+    /// Visible windows AX did not list. They are never part of the authorized
+    /// cohort. The CG owner must corroborate any provisional isolation.
+    let unreadWindows: [Int64: ProjectionWindowOwner]
+    /// The window server's name for each owner of a visible window.
+    let ownerNames: [pid_t: String]
+    /// Failed per-owner reads are separate from failures of the inventory itself.
+    let unavailableOwners: [pid_t: String]
+    /// Raw desktop membership before filtering attached and unreadable windows.
+    let sampledOwners: [Int64: pid_t]?
+    init(handles: [ProjectionWindowHandle], visibleWindowIds: Set<Int64>, ownerPids: Set<pid_t>, ignoredWindowIds: Set<Int64> = [],
+         unreadWindows: [Int64: ProjectionWindowOwner] = [:], ownerNames: [pid_t: String] = [:],
+         unavailableOwners: [pid_t: String] = [:], sampledOwners: [Int64: pid_t]? = nil) {
+        self.unavailableOwners = unavailableOwners; self.sampledOwners = sampledOwners
         self.handles = handles; self.visibleWindowIds = visibleWindowIds; self.ownerPids = ownerPids; self.ignoredWindowIds = ignoredWindowIds
+        self.unreadWindows = unreadWindows; self.ownerNames = ownerNames
     }
 }
 
 protocol TargetedProjectionWindowReading: Sendable {
     var supportsCacheAudit: Bool { get }
+    func visibleDesktopWindowIds() -> Set<Int64>?
     func auditInventory(ignored: [ProjectionWindowHandle], beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure>
     func auditRead(handle: ProjectionWindowHandle, beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
         -> Result<TargetedWindowObservation, ProjectionObservationFailure>
     func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure>
+    /// The same read, allowed to finish without the visible windows in `tolerating`
+    /// when AX does not list them (see `ProjectionUnreadableWindows`). A reader
+    /// without this tolerates nothing.
+    func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>, tolerating: Set<Int64>)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure>
+    func auditInventory(ignored: [ProjectionWindowHandle], tolerating: Set<Int64>,
+                        beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure>
     func focusedElement(pid: pid_t) -> Result<AXUIElement?, ProjectionObservationFailure>
     func read(element: AXUIElement?, pid: pid_t, expectedWindowId: Int64?)
         -> Result<TargetedWindowObservation, ProjectionObservationFailure>
     func freshWindowHandle(pid: pid_t, windowId: Int64) -> Result<ProjectionWindowHandle, ProjectionObservationFailure>
+    /// The window-server ID behind an AX element, when it can be told without
+    /// reading the window; nil when it cannot.
+    func windowId(of element: AXUIElement) -> Int64?
 }
 
 extension TargetedProjectionWindowReading {
     var supportsCacheAudit: Bool { false }
+    func visibleDesktopWindowIds() -> Set<Int64>? { nil }
+    func windowId(of element: AXUIElement) -> Int64? { nil }
     func auditInventory(ignored: [ProjectionWindowHandle], beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> { .failure(.init(code: "cache_audit_reader_unsupported")) }
     func auditRead(handle: ProjectionWindowHandle, beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
@@ -240,6 +280,24 @@ extension TargetedProjectionWindowReading {
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
         .failure(.init(code: "world_inventory_reader_unavailable"))
     }
+    func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>, tolerating: Set<Int64>)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> { inventory(enrollOwners: enrollOwners) }
+    func auditInventory(ignored: [ProjectionWindowHandle], tolerating: Set<Int64>,
+                        beforeExternalCall: @escaping @Sendable () -> ProjectionObservationFailure?)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        auditInventory(ignored: ignored, beforeExternalCall: beforeExternalCall)
+    }
+}
+
+/// @canonical projection_unresolved_window_split -- of the visible rows no read
+/// classified, the ones the caller tolerates are left out and every other one
+/// still fails the read. Tolerance never covers a row the caller did not name.
+func projectionSplitUnresolvedWindows(_ unresolved: Set<Int64>, tolerated: Set<Int64>,
+                                      owners: [Int64: ProjectionWindowOwner])
+    -> (left: [Int64: ProjectionWindowOwner], required: Set<Int64>) {
+    let left = unresolved.intersection(tolerated)
+    return (Dictionary(uniqueKeysWithValues: left.map { ($0, owners[$0] ?? ProjectionWindowOwner(pid: 0, name: "")) }),
+            unresolved.subtracting(left))
 }
 
 /// The exceptional owner query requires one exact candidate; aliases, foreign owners and unknown

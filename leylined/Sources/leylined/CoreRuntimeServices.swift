@@ -14,11 +14,27 @@ final class CoreRuntimeServices: @unchecked Sendable {
     private let snapshots: TargetedProjectionSnapshot
     private let renderer: BorderRenderer?
     private let actions: ResidentActionController
+    private let journal: ResidentEffectorFileJournal
+    private let environment: ResidentLifecycleEnvironment
+    private let recoveryIO = DispatchQueue(label: "leylined.recovery.journal", qos: .utility)
+    private var recoveryReading = false // lifecycleQueue only
+    private var failedJournalIdentity: String? // recoveryIO only
+    private var nextTapAudit: UInt64 = 0 // lifecycleQueue only
+    private let shutdown = ResidentAtomic<Bool>(false)
     private let trustedProvider: @Sendable () -> Bool
+    /// AppKit's usable frame per display UUID, read on the main thread. A lifecycle
+    /// start reads it again, so a restart never plans on display geometry cached
+    /// before the displays last changed.
+    private let usableDisplayFrames: @MainActor @Sendable () -> [String: Frame]
     private let maintenance = ResidentMaintenance()
     private let controlRequests = ResidentControlRequests()
     private let inputCapabilityGate = ResidentControlTimeout.CapabilityGate()
     private let startupSeedGate: ResidentStartupSeedGate
+    private var unsettledRetry: ResidentUnsettledRetry!
+    var retrySnapshot: JSONValue { unsettledRetry.snapshot }
+    /// The lifecycle generation of a Start between its admission and its own
+    /// baseline reconciliation; 0 otherwise. The unsettled retry holds meanwhile.
+    private let startPendingGeneration = ResidentAtomic<UInt64>(0)
     private let readinessLock = NSLock()
     private var readinessWorld: JSONValue = .null
     private var inputSpaceTarget: ResidentSpaceTarget? // readinessLock only
@@ -47,13 +63,22 @@ final class CoreRuntimeServices: @unchecked Sendable {
     init(server: CoreServer, home: String,
          observationQueue: DispatchQueue, feed: ProjectionInputFeed,
          snapshots: TargetedProjectionSnapshot, renderer: BorderRenderer?,
-         actions: ResidentActionController, trustedProvider: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() }) throws {
+         actions: ResidentActionController, journal: ResidentEffectorFileJournal,
+         trustedProvider: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
+         environment: ResidentLifecycleEnvironment = .live,
+         usableDisplayFrames: @escaping @MainActor @Sendable () -> [String: Frame]) throws {
         self.server = server; self.observationQueue = observationQueue
         self.feed = feed; self.snapshots = snapshots; self.renderer = renderer; self.actions = actions; self.trustedProvider = trustedProvider
+        self.usableDisplayFrames = usableDisplayFrames
+        self.journal = journal; self.environment = environment
         startupSeedGate = ResidentStartupSeedGate()
         readinessWorld = server.worldState
+        unsettledRetry = ResidentUnsettledRetry(attempt: { [weak self] _, attempt, finished in
+            guard let self else { finished(false); return }
+            self.readDesktopAgain(attempt: attempt, finished: finished)
+        })
         do {
-            let initial = ResidentSettingsStore.read(path: ResidentSettingsStore.defaultPath())
+            let initial = environment.settings()
             desiredRunning = initial.errorCode == nil && initial.desiredRunning
             settingsFaulted = initial.errorCode != nil
             _ = server.applyWorldDelta(["event": .string("management_preference_loaded"),
@@ -97,6 +122,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
             }, onFaultRelease: { [weak self] event in self?.faultNoticeMailbox?.submit(event) })
             server.updateResidentHealth(["mode_source": .string("in_process")])
             actions.setInputGenerationReader { [weak input] in input?.routing.generation }
+            actions.setWindowFaultHandler { [weak self] fault in self?.setWindowAside(fault) }
             actions.setInputProgressHandler { [weak input] receipt, generation, progress in
                 _ = input?.noteActionProgress(receiptUptimeNs: receipt, generation: generation, progressUptimeNs: progress)
             }
@@ -110,6 +136,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
             }, overflow: { [server] in
                 server.updateResidentHealth(["input_unavailable_reason": .string("input_stop_waiter_overflow")])
             })
+        guard environment.installDesktopServices else { return }
         do {
             let path = ResidentLayout.borders(config: ResidentPaths.config())
             geometryEvents = SettingsEvents(path: path, readSnapshot: Self.readGeometry,
@@ -304,6 +331,9 @@ final class CoreRuntimeServices: @unchecked Sendable {
             inputSpaceTarget = target; inputSpaceObserverEpoch = epoch; readinessWorld = snapshot.world
         }
         actions.receive(snapshot)
+        let worldEvent = snapshot.world.worldEvent
+        unsettledRetry.update(cause: Self.unsettledCause(snapshot.world, trusted: trustedProvider()),
+            urgent: Self.unsettledIsUrgent(snapshot.world), externalEvent: WorldEvent.external.contains(worldEvent) || AccessibilityFocusEventKind.isWindowLifecycle(worldEvent))
         if let startup = startupSeedGate.observe(snapshot, generation: lifecycleGeneration.load(ordering: .acquiring),
             observationEpoch: server.observationEpoch) {
             lifecycleQueue.async { [self] in
@@ -317,13 +347,16 @@ final class CoreRuntimeServices: @unchecked Sendable {
         if eligible || controlEligible || navigable, let input, input.health()["tap_installed"]?.boolValue != true,
            !inputStartAttempted.exchange(true, ordering: .acquiringAndReleasing) {
             lifecycleQueue.async { [self] in
-                // Deliberately NOT worldReady: a guard failure here leaves inputStartAttempted
-                // latched until a control stop/restart, so this recheck must stay exactly as
-                // narrow as it was (geometry is gated by inputCanClaim, not by tap startup).
-                guard desiredRunning, trustedProvider(), server.worldState.managementEnabled,
-                      server.worldState.at(path: "persistence_available")?.boolValue != false,
-                      server.worldState.worldComplete == true else { return }
-                _ = startInput(input)
+                // Release admission *before* checking the latest world. A change
+                // after this point can schedule its own recheck, and a change
+                // before it is included in this read.
+                inputStartAttempted.store(false, ordering: .releasing)
+                guard desiredRunning, !startupSeedGate.blocksClaims,
+                      Self.inputReady(server.worldState, trusted: trustedProvider()),
+                      input.health()["tap_installed"]?.boolValue != true,
+                      !shutdown.load(ordering: .acquiring) else { return }
+                inputStartAttempted.store(true, ordering: .releasing)
+                if !startInput(input) { parkForRecovery("resident_input_unavailable") }
             }
         }
         inputCapabilityGate.perform { input?.setClaimsAllowed(eligible, spaceControlAllowed: controlEligible,
@@ -334,7 +367,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
         }
         input?.noteAuthorityProgress()
         controlsMailbox?.submit(snapshot)
-        var health: JSONObject = ["effects": actions.health]
+        var health: JSONObject = ["effects": actions.health, "unsettled_retry": unsettledRetry.snapshot]
         if let input { health["input"] = .object(input.health()) }
         server.updateResidentHealth(health)
     }
@@ -474,7 +507,9 @@ final class CoreRuntimeServices: @unchecked Sendable {
     /// is never held to the old scope: each attempt takes its own baseline, and
     /// readiness is verified against the world that plan saw. So a contention
     /// that also changed the window set or Space (an app activated or quit with
-    /// its windows, a Space switch) re-plans instead of parking "Recovery needed".
+    /// its windows, a Space switch) re-plans at once. These attempts are only the
+    /// fast path: a start that uses them up keeps waiting, and the unsettled retry
+    /// reads the desktop again.
     /// Live 2026-12-07: an app activated half a second into the startup frames,
     /// cancelled them with a changed window set, and the old same-scope rule parked.
     /// `baseline` stays for callers' and diagnostics' symmetry.
@@ -491,29 +526,135 @@ final class CoreRuntimeServices: @unchecked Sendable {
             && current.at(path: "desired_running")?.boolValue != false
     }
 
-    /// A display whose current Space the baseline has not identified yet (a native
-    /// full-screen Space created since the last Space read) has no context, so
-    /// planning refuses. That is a place the operator is, not a fault: startup keeps
-    /// waiting, and the next Space-switch sweep with a complete world re-runs it
-    /// instead of parking "Recovery needed". An identified full-screen Space is an
-    /// exact context that tiles nothing, and the other displays start normally.
-    static let startupDesktopSpaceAwaitReasons: Set<String> = [
-        "space_contexts_unavailable", "space_contexts_ambiguous_or_incomplete"]
+    /// @canonical startup_needs_operator -- the only causes that end a start (E3 in
+    /// `docs/contracts/convergence-and-recovery.md`): saved state that cannot be read or
+    /// written, settings that are invalid, or an input tap macOS will not grant. Every
+    /// other failed start is a wait. The resident stays Starting and observing, and the
+    /// unsettled retry reads the desktop again until the start succeeds.
+    static let startupOperatorReasons: Set<String> = [
+        "resident_input_unavailable", "journal_append_failed", "minimum_store_invalid", "fixed_aspect_store_invalid"]
 
-    static func startupAwaitsDesktopSpace(_ result: JSONValue) -> Bool {
-        result.at(path: "status") == .string("refused")
-            && result.at(path: "action_id") == .string("world.reconcile")
-            && (result.at(path: "reconciliation_failure_reason") ?? result.at(path: "reason"))?.stringValue
-                .map(startupDesktopSpaceAwaitReasons.contains) == true
+    static func startupNeedsOperator(reason: String, world: JSONValue) -> Bool {
+        world.at(path: "persistence_available")?.boolValue == false
+            || world.at(path: "geometry_available")?.boolValue == false
+            || startupOperatorReasons.contains(reason)
     }
 
-    /// A start that cannot verify readiness yet keeps waiting, armed and observing,
-    /// when the cause is one a later complete sweep can cure: Accessibility trust
-    /// not granted, a world some window still keeps incomplete, or no desktop Space
-    /// on screen. Process startup and every lifecycle Start share this rule; any
-    /// other failure parks "Recovery needed".
-    static func startupWaitsForRecovery(_ result: JSONValue, trusted: Bool, world: JSONValue) -> Bool {
-        !trusted || world.worldComplete != true || startupAwaitsDesktopSpace(result)
+    /// @canonical unsettled_cause -- why a layout is still owed, or nil when nothing is
+    /// or when reading the desktop again cannot help: the operator turned management
+    /// off, Accessibility is untrusted (the trust poll owns that wait), the session is
+    /// locked (unlock reads again), saved state or settings need the operator, or the
+    /// process's first read is still pending.
+    static func unsettledCause(_ world: JSONValue, trusted: Bool) -> String? {
+        guard trusted, world.managementEnabled,
+              world.at(path: "desired_running")?.boolValue != false,
+              world.at(path: "persistence_available")?.boolValue != false,
+              world.at(path: "geometry_available")?.boolValue != false,
+              world.at(path: "observation.failure_code")?.stringValue != "session_locked",
+              world.at(path: "resident_status")?.stringValue != "Desktop locked",
+              world.at(path: "observation.world_failure_code")?.stringValue != "bootstrap_pending",
+              let complete = world.worldComplete else { return nil }
+        if !complete { return world.worldIncompleteCause ?? "world_incomplete" }
+        if world.at(path: "resident_starting")?.boolValue == true {
+            return world.at(path: "resident_unavailable_reason")?.stringValue ?? "resident_starting"
+        }
+        return pendingObservation(world) ?? ResidentActionController.pendingLayoutReason(world)
+    }
+
+    static func pendingObservation(_ world: JSONValue) -> String? {
+        if let scope = world.isolatedScope { return scope }
+        guard world.at(path: "recovery_pending") == .bool(true) else { return nil }
+        return world.at(path: "recovery_reason")?.stringValue ?? "recovery_pending"
+    }
+
+    /// A waiting start keeps the keyboard off, and an unreadable desktop tiles nothing:
+    /// both retry on the short cap. A running resident on a readable desktop that only
+    /// owes a layout pass (a window that will not take its frame) retries on the long
+    /// one, because each read costs a full sweep and can cancel a command in flight.
+    static func unsettledIsUrgent(_ world: JSONValue) -> Bool {
+        world.worldComplete != true || world.at(path: "resident_starting")?.boolValue == true || pendingObservation(world) != nil
+    }
+
+    /// Why the unsettled retry must not read the desktop right now. A fresh read
+    /// can replace a degraded registration or reveal a changed window lifetime,
+    /// so it waits for a layout pass or an interaction to finish.
+    static func unsettledRetryHold(_ world: JSONValue, effects: JSONValue, startupReconciling: Bool,
+                                   startPending: Bool = false) -> String? {
+        if startPending { return "lifecycle_start_in_progress" }
+        if startupReconciling { return "startup_reconcile_in_flight" }
+        if (world.at(path: "mode")?.stringValue ?? "default") != "default" { return "interaction_in_progress" }
+        if let flight = effects.at(path: "in_flight"), flight != .null { return "effect_in_flight" }
+        if (effects.at(path: "pending_count")?.intValue ?? 0) > 0 { return "effect_pending" }
+        if effects.at(path: "controller_nonterminal_request_ids")?.arrayValue?.isEmpty == false { return "command_queued" }
+        if effects.at(path: "reconciliation_pending")?.boolValue == true { return "layout_pass_pending" }
+        return nil
+    }
+
+    private func unsettledRetryHold(_ world: JSONValue) -> String? {
+        let pending = startPendingGeneration.load(ordering: .acquiring)
+        return Self.unsettledRetryHold(world, effects: actions.health,
+            startupReconciling: startupSeedGate.isReconciling,
+            startPending: pending != 0 && pending == lifecycleGeneration.load(ordering: .acquiring))
+    }
+
+    /// The first attempts and then one a minute are traced; a wait at the cap must not
+    /// evict the events that began it from the in-memory trace.
+    static func unsettledRetryTraces(attempt: Int, reads: Int64) -> Bool { attempt < 10 || reads % 12 == 0 }
+
+    /// The unsettled retry's attempt: the fresh read a Restart performs (display
+    /// geometry, Space baseline, window handles), without stopping input. The world it
+    /// publishes drives the ordinary paths: a waiting start reconciles again, and a
+    /// running resident plans a layout pass.
+    private func readDesktopAgain(attempt: Int, finished: @escaping @Sendable (Bool) -> Void) {
+        let world = server.worldState
+        guard let cause = Self.unsettledCause(world, trusted: trustedProvider()), !maintenance.isExclusive else {
+            finished(false); return
+        }
+        let hold = unsettledRetryHold(world)
+        let reads = unsettledRetry.snapshot.at(path: "read_count")?.intValue ?? 0
+        if Self.unsettledRetryTraces(attempt: attempt, reads: reads) {
+            ResidentPerformanceTrace.shared.record("unsettled_retry", fields: [
+                "cause": .string(cause), "attempt": .int(Int64(attempt)), "held": hold.map(JSONValue.string) ?? .null,
+                "urgent": .bool(Self.unsettledIsUrgent(world)),
+                "resident_status": world.at(path: "resident_status") ?? .null,
+                "revision": .int(Int64(clamping: server.currentRevision))])
+        }
+        guard hold == nil else { finished(false); return }
+        let epoch = server.observationEpoch
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { finished(false); return }
+            let application = self.environment.frontmost()
+            let frames = MainActor.assumeIsolated { self.usableDisplayFrames() }
+            self.observationQueue.async { [self] in
+                // The lane may have been busy with the read this attempt was waiting on.
+                let current = server.worldState
+                guard server.observationEpoch == epoch, !maintenance.isExclusive,
+                      Self.unsettledCause(current, trusted: trustedProvider()) != nil,
+                      unsettledRetryHold(current) == nil else { finished(false); return }
+                snapshots.setUsableDisplayFrames(frames)
+                feed.unsettledRecovery(frontmost: application)
+                finished(true)
+            }
+        }
+    }
+
+    /// A run of layout passes gave up on one window. The observation stops treating
+    /// it as eligible and publishes that, and the ordinary layout pass then tiles the
+    /// rest without it. The window stays where it is until it closes, its application
+    /// quits or the operator starts Leyline again.
+    private func setWindowAside(_ fault: ResidentWindowFaults.Fault) {
+        let epoch = server.observationEpoch
+        observationQueue.async { [self] in
+            guard server.observationEpoch == epoch, !maintenance.isExclusive, server.worldState.managementEnabled,
+                  snapshots.setWindowAside(windowId: fault.windowID, pid: pid_t(clamping: fault.pid), reason: fault.reason) else { return }
+            let row = server.worldState.at(path: "windows")?.arrayValue?.first { $0.at(path: "window_id")?.intValue == fault.windowID }
+            ResidentPerformanceTrace.shared.record("window_set_aside", fields: [
+                "window_id": .int(fault.windowID), "pid": .int(fault.pid), "reason": .string(fault.reason),
+                "app": row?.at(path: "app") ?? .null, "title": row?.at(path: "title") ?? .null,
+                "resident_status": server.worldState.at(path: "resident_status") ?? .null,
+                "revision": .int(Int64(clamping: server.currentRevision))])
+            feed.windowSetAside()
+        }
     }
 
     /// The reason a start that did not reach Running reports. The startup
@@ -546,7 +687,143 @@ final class CoreRuntimeServices: @unchecked Sendable {
         return nil
     }
 
+    /// The existing permission audit owns the wait for an operator action.
+    /// A healthy resident does no journal or settings work on this path.
+    func auditRecovery() {
+        lifecycleQueue.async { [weak self] in
+            guard let self, desiredRunning, !settingsFaulted, !maintenance.isExclusive,
+                  !shutdown.load(ordering: .acquiring), !startupSeedGate.isReconciling,
+                  !recoveryReading else { return }
+            let generation = lifecycleGeneration.load(ordering: .acquiring)
+            guard generation == 0 || generation != startPendingGeneration.load(ordering: .acquiring) else { return }
+            let world = server.worldState
+            guard world.at(path: "desired_running") == .bool(true),
+                  world.at(path: "resident_status") != .string("Resetting"),
+                  world.at(path: "resident_status") != .string("Restarting") else { return }
+            if world.at(path: "persistence_available") == .bool(false) {
+                let reason = world.at(path: "resident_unavailable_reason")?.stringValue
+                let named = reason.flatMap { $0.hasPrefix("journal_") || $0.hasSuffix("_store_invalid") ? $0 : nil }
+                parkForRecovery(named ?? (world.at(path: "journal_highwater_available") == .bool(false)
+                    ? "journal_recovery_failed" : "journal_write_failed"))
+                recoverJournal(generation: generation)
+                return
+            }
+            if world.at(path: "geometry_available") == .bool(false) {
+                parkForRecovery("geometry_unavailable")
+                return
+            }
+            if !trustedProvider() {
+                parkForRecovery("ax_untrusted")
+                return
+            }
+            guard world.at(path: "resident_status") == .string("Recovery needed") || !world.managementEnabled else { return }
+            let reason = world.at(path: "resident_unavailable_reason")?.stringValue
+            if reason == "resident_input_unavailable" {
+                guard environment.mayListen() else { nextTapAudit = 0; return }
+                // TCC can preflight as granted while the window server still
+                // withholds keys. Bound full activation attempts in that state.
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now >= nextTapAudit else { return }
+                nextTapAudit = now + ResidentUnsettledRetry.delayCapMilliseconds * 1_000_000
+            }
+            performLifecycle(.start)
+        }
+    }
+
+    /// Revoke authority before examining saved state. The preference stays
+    /// ON. A later Stop always retires both the audit and its continuation.
+    private func parkForRecovery(_ cause: String) {
+        let world = server.worldState
+        if world.at(path: "resident_status") == .string("Recovery needed"),
+           world.at(path: "resident_unavailable_reason") == .string(cause), !world.managementEnabled { return }
+        startupSeedGate.cancel()
+        input?.setClaimsAllowed(false, reason: .worldOrFocusedSpaceUnavailable)
+        actions.invalidate(cause: "cancel")
+        _ = server.applyWorldDelta(["event": .string("resident_recovery_needed"),
+            "management_enabled": .bool(false), "resident_starting": .bool(false),
+            "resident_running": .bool(false), "resident_status": .string("Recovery needed"),
+            "resident_unavailable_reason": .string(cause), "mode": .string("default")])
+        inputStopBarrier.stop()
+    }
+
+    /// On a malformed journal the next audit checks only file identity and
+    /// permissions. Never reparse the same potentially large corrupt file.
+    private func readRepairedCheckpoint() -> (UInt64, JSONValue?)? {
+        guard let identity = try? journal.writableIdentity(), identity != failedJournalIdentity else { return nil }
+        do {
+            let checkpoint = try journal.recoverCheckpoint()
+            let model = checkpoint.state ?? .object([:])
+            guard Minsize.validStore(model.at(path: "minimum_sizes") ?? .object([:])),
+                  ResidentPlanner.eligibleWindows([], state: model) != nil else {
+                failedJournalIdentity = identity
+                return nil
+            }
+            failedJournalIdentity = nil
+            return (checkpoint.highWaterRevision, checkpoint.state)
+        } catch ResidentEffectorJournalError.corrupt {
+            failedJournalIdentity = identity
+            return nil
+        } catch { return nil }
+    }
+
+    /// Drain reserved journal writes, validate the private file off the
+    /// lifecycle lane, and restore only a committed checkpoint. Never reset a
+    /// damaged journal automatically or replay its effects.
+    private func recoverJournal(generation: UInt64) {
+        recoveryReading = true
+        let current: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return lifecycleGeneration.load(ordering: .acquiring) == generation
+                && !shutdown.load(ordering: .acquiring) && !maintenance.isExclusive
+        }
+        actions.whenIOQuiescent { [weak self] in
+            guard let self else { return }
+            recoveryIO.async { [self] in
+                let recovered = readRepairedCheckpoint()
+                lifecycleQueue.async { [self] in
+                    defer { recoveryReading = false }
+                    guard current(), desiredRunning, !settingsFaulted, let (high, state) = recovered else { return }
+                    let world = server.worldState
+                    guard world.at(path: "resident_status") == .string("Recovery needed"),
+                          !world.managementEnabled else { return }
+                    var model = state?.objectValue ?? [:]
+                    model.removeValue(forKey: "interaction")
+                    var delta: JSONObject = ["event": .string("journal_recovered"),
+                        "journal_highwater_available": .bool(true), "checkpoint_recovered": .bool(state != nil)]
+                    if state != nil || world.at(path: "journal_highwater_available") == .bool(false) {
+                        delta["model_state"] = .object(model)
+                    }
+                    let restored = server.applyWorldDelta(delta, recoveredJournalRevision: high,
+                        commitGuard: { current() ? nil : "journal_recovery_retired" })
+                    guard restored.status == .accepted else { return }
+                    actions.finishMaintenance(isCurrent: current) { [weak self] in
+                        guard let self else { return }
+                        self.lifecycleQueue.async { [self] in
+                            guard current(), desiredRunning, !settingsFaulted else { return }
+                            performLifecycle(.start)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #if LEYLINE_BUILD_TESTS
+    func lifecycleForTest(_ action: ResidentLifecycleAction) {
+        lifecycleQueue.async { [self] in performLifecycle(action) }
+    }
+    func simulateUnlatchedTapForTest(_ operation: () -> Void) {
+        lifecycleQueue.sync {
+            inputStartAttempted.store(false, ordering: .releasing)
+            operation()
+        }
+        lifecycleQueue.sync {}
+    }
+    #endif
+
     func stopForShutdown() {
+        shutdown.store(true, ordering: .releasing)
+        unsettledRetry.update(cause: nil, externalEvent: false)
         heartbeat?.cancel(); heartbeat = nil
         geometryEvents?.stop()
         settings?.stop()
@@ -560,8 +837,10 @@ final class CoreRuntimeServices: @unchecked Sendable {
         actions.invalidate(cause: "cancel")
         var delta: JSONObject = ["event": .string("session_locked"), "mode": .string("default"),
             "focus": .null, "observation": .object(["world_complete": .bool(false), "failure_code": .string("session_locked")])]
-        if server.worldState.at(path: "persistence_available")?.boolValue != false,
-           server.worldState.at(path: "geometry_available")?.boolValue != false {
+        let current = server.worldState
+        if current.managementEnabled, current.at(path: "resident_status") != .string("Recovery needed"),
+           current.at(path: "persistence_available")?.boolValue != false,
+           current.at(path: "geometry_available")?.boolValue != false {
             delta["resident_status"] = .string("Desktop locked")
             delta["resident_unavailable_reason"] = .string("session_locked")
         }
@@ -574,7 +853,8 @@ final class CoreRuntimeServices: @unchecked Sendable {
     }
 
     private func startInput(_ input: ResidentInput) -> Bool {
-        let started = inputCapabilityGate.perform { input.health()["tap_installed"]?.boolValue == true || input.start() }
+        let started = inputCapabilityGate.perform { input.health()["tap_installed"]?.boolValue == true || environment.startTap(input) }
+        if started { nextTapAudit = 0 }
         modeLock.lock(); let sequence = modeSequence; modeLock.unlock()
         server.updateResidentHealth(["input": .object(input.health()), "input_started": .bool(started),
             "input_unavailable_reason": started ? .null : .string("input_monitoring_permission_or_tap_unavailable")])
@@ -685,17 +965,19 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 actions.invalidate(cause: "settings-failure")
                 input?.releaseModal(reason: .settingsFailure)
                 _ = server.applyWorldDelta(["event": .string("settings_failed"), "management_enabled": .bool(false),
-                    "desired_running": .null,
+                    "desired_running": .null, "resident_status": .string("Recovery needed"),
+                    "resident_running": .bool(false), "resident_starting": .bool(false),
                     "resident_unavailable_reason": .string(snapshot.errorCode!)])
                 return
             }
             let recovering = settingsFaulted
             settingsFaulted = false
-            _ = server.applyWorldDelta(["event": .string("settings_changed"),
+            var delta: JSONObject = ["event": .string("settings_changed"),
                 "desired_running": .bool(snapshot.desiredRunning),
-                "space_activation": .object(JSONObject(unordered: snapshot.spacesEnabled.mapValues(JSONValue.bool))),
-                "resident_unavailable_reason": .null])
-            if snapshot.desiredRunning != desiredRunning || (recovering && snapshot.desiredRunning) {
+                "space_activation": .object(JSONObject(unordered: snapshot.spacesEnabled.mapValues(JSONValue.bool)))]
+            if recovering { delta["resident_unavailable_reason"] = .null }
+            _ = server.applyWorldDelta(delta)
+            if snapshot.desiredRunning != desiredRunning || recovering {
                 performLifecycle(snapshot.desiredRunning ? .start : .stop)
             }
         }
@@ -800,6 +1082,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
             case .start:
                 inputStartAttempted.store(false, ordering: .releasing)
                 desiredRunning = true
+                startPendingGeneration.store(generation, ordering: .releasing)
                 _ = server.applyWorldDelta(["event": .string("resident_starting"), "resident_starting": .bool(true),
                     "resident_running": .bool(false), "resident_status": .string("Starting")])
                 inputStopBarrier.stop(resume: { [weak self] in
@@ -898,10 +1181,17 @@ final class CoreRuntimeServices: @unchecked Sendable {
         guard lifecycleGeneration.load(ordering: .acquiring) == generation else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.lifecycleGeneration.load(ordering: .acquiring) == generation else { return }
-            let running = NSWorkspace.shared.frontmostApplication
-            let application = running.map { ProjectionApplication(pid: $0.processIdentifier, name: $0.localizedName ?? "") }
+            let application = self.environment.frontmost()
+            // A start is a fresh baseline of everything it reads, display geometry
+            // included. A parked or stopped resident ignores display events, so the
+            // frames cached before it stopped may describe displays that have changed.
+            let frames = MainActor.assumeIsolated { self.usableDisplayFrames() }
             self.observationQueue.async { [self] in
                 guard lifecycleGeneration.load(ordering: .acquiring) == generation else { return }
+                snapshots.setUsableDisplayFrames(frames)
+                // An operator start tries every window again, including one set aside.
+                snapshots.clearSetAside()
+                actions.resetWindowFaults()
                 feed.start(frontmost: application)
                 guard lifecycleGeneration.load(ordering: .acquiring) == generation else { feed.stop(); snapshots.stop(); return }
                 // A fresh start retires the reason an earlier park published. While it
@@ -916,10 +1206,25 @@ final class CoreRuntimeServices: @unchecked Sendable {
                     // still keeps the world incomplete stays Starting and observing,
                     // and the sweep that completes the world runs the reconcile again.
                     let startup = startupSeedGate.rearm(generation: generation, observationEpoch: server.observationEpoch)
+                    if startPendingGeneration.load(ordering: .acquiring) == generation {
+                        startPendingGeneration.store(0, ordering: .releasing)
+                    }
                     reconcileBaseline(generation: generation, completion: completion, startup: startup)
                 }
             }
         }
+    }
+
+    /// A start that is waiting says why. Management stays on, so observation continues.
+    private func publishStartupWait(reason: String?, generation: UInt64, requestID: String, result: JSONValue, revision: UInt64) {
+        _ = server.applyWorldDelta(["event": .string("resident_start_waiting"), "resident_starting": .bool(true),
+            "resident_running": .bool(false), "resident_status": .string("Starting"),
+            "startup_readiness": .object(["readiness_verified": .bool(false),
+                "readiness_revision": .int(Int64(clamping: revision)),
+                "reconciliation_request_id": .string(requestID), "reconciliation_result": result]),
+            "resident_unavailable_reason": reason.map(JSONValue.string) ?? .null], commitGuard: { [lifecycleGeneration] in
+                lifecycleGeneration.load(ordering: .acquiring) == generation ? nil : "startup_lifecycle_retired"
+            })
     }
 
     private func reconcileBaseline(generation: UInt64, completion: LifecycleCompletion?, startup: ResidentStartupSeedGate.Scope? = nil,
@@ -958,12 +1263,22 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 let started = inputStarted && trustedProvider() && Self.worldReady(verified.world)
                     && result.at(path: "reconciliation_verified_scope") == ResidentActionController.reconciliationScope(verified.world)
                     && verified.world.at(path: "model_state.space_partitions") == beforeInput.world.at(path: "model_state.space_partitions")
-                let reason = started ? nil : Self.startupFailureReason(result, matched: matched, reconciled: reconciled,
-                    ready: ready, world: verified.world)
-                if let startup, !started,
-                   Self.startupWaitsForRecovery(result, trusted: trustedProvider(), world: verified.world),
-                   startupSeedGate.waitForRecovery(startup, generation: generation, observationEpoch: server.observationEpoch) {
-                    input?.stop()
+                // Input that started and a world that then moved is contention. Only a
+                // tap that would not start is `resident_input_unavailable`.
+                let reason = started ? nil : inputStarted ? "startup_reconciliation_scope_changed"
+                    : Self.startupFailureReason(result, matched: matched, reconciled: reconciled, ready: ready, world: verified.world)
+                if let startup, !started, !Self.startupNeedsOperator(reason: reason ?? "", world: verified.world) {
+                    // Not a cause the operator can clear, so not an end. The resident
+                    // stays Starting and observing with the reason published, and the
+                    // unsettled retry reads the desktop again until a start succeeds.
+                    guard startupSeedGate.waitForRecovery(startup, generation: generation,
+                        observationEpoch: server.observationEpoch) else { input?.stop(); return }
+                    // The tap is left as it is. A waiting start blocks every claim, so
+                    // an installed tap passes all keys through, and the next attempt may
+                    // come at once: stopping is asynchronous, and a start racing that
+                    // teardown either keeps a dying tap or is refused a new one.
+                    publishStartupWait(reason: reason, generation: generation, requestID: requestID, result: result,
+                        revision: verified.revision)
                     // A control that asked for this start gets its one terminal answer
                     // now: readiness is not verified, and the resident keeps Starting.
                     // The reconcile a later sweep admits carries no completion.
@@ -974,16 +1289,20 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 }
                 if let startup, !startupSeedGate.finish(startup, generation: lifecycleGeneration.load(ordering: .acquiring),
                     observationEpoch: server.observationEpoch) { input?.stop(); return }
-                // Readiness failure parks capabilities while preserving the
-                // operator's ON preference for recovery/restart.
+                // Only a cause the operator must clear parks capabilities; the ON
+                // preference is preserved for recovery/restart.
                 if !started { input?.stop() }
-                let published = server.applyWorldDelta(["event": .string(started ? "resident_start_completed" : "resident_start_failed"),
+                var publication: JSONObject = ["event": .string(started ? "resident_start_completed" : "resident_start_failed"),
                     "resident_starting": .bool(false), "management_enabled": .bool(started), "resident_running": .bool(started),
                     "resident_status": .string(started ? "Running" : "Recovery needed"),
                     "startup_readiness": .object(["readiness_verified": .bool(started),
                         "readiness_revision": .int(Int64(clamping: verified.revision)),
                         "reconciliation_request_id": .string(requestID), "reconciliation_result": result]),
-                    "resident_unavailable_reason": reason.map(JSONValue.string) ?? .null], commitGuard: { [weak self] in
+                    "resident_unavailable_reason": reason.map(JSONValue.string) ?? .null]
+                if ["minimum_store_invalid", "fixed_aspect_store_invalid"].contains(reason ?? "") {
+                    publication["persistence_available"] = .bool(false)
+                }
+                let published = server.applyWorldDelta(publication, commitGuard: { [weak self] in
                         guard let self else { return "runtime_unavailable" }
                         guard started else { return self.lifecycleGeneration.load(ordering: .acquiring) == generation ? nil : "startup_lifecycle_retired" }
                         let world = self.readinessLock.withLock { self.readinessWorld }
@@ -992,17 +1311,17 @@ final class CoreRuntimeServices: @unchecked Sendable {
                             generation: generation, currentGeneration: self.lifecycleGeneration.load(ordering: .acquiring))
                     })
                 guard published.status == .accepted else {
-                    input?.stop()
-                    if lifecycleGeneration.load(ordering: .acquiring) == generation {
-                        _ = server.applyWorldDelta(["event": .string("resident_start_failed"), "resident_starting": .bool(false),
-                            "management_enabled": .bool(false), "resident_running": .bool(false),
-                            "resident_status": .string("Recovery needed"),
-                            "resident_unavailable_reason": published.reason.map(JSONValue.string) ?? .string("startup_publication_refused")],
-                            commitGuard: { [lifecycleGeneration] in
-                                lifecycleGeneration.load(ordering: .acquiring) == generation ? nil : "startup_lifecycle_retired"
-                            })
+                    let current = lifecycleGeneration.load(ordering: .acquiring) == generation
+                    if !current { input?.stop() }
+                    if current {
+                        // The world moved between verification and publication. That is
+                        // contention, not a cause for the operator: wait for the next read.
+                        startupSeedGate.resumeWaiting(generation: generation, observationEpoch: server.observationEpoch)
+                        publishStartupWait(reason: published.reason ?? "startup_publication_refused", generation: generation,
+                            requestID: requestID, result: result, revision: verified.revision)
                     }
-                    completion?(.failed, published.reason, ["readiness_verified": .bool(false), "management_enabled": .bool(false)])
+                    completion?(.failed, published.reason, ["readiness_verified": .bool(false), "startup_pending": .bool(current),
+                        "management_enabled": .bool(current)])
                     return
                 }
                 completion?(started ? .accepted : .failed, reason, ["baseline_ready": .bool(ready),

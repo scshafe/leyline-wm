@@ -27,12 +27,13 @@ Every deadline has an explicit purpose and owner. Liveness watchdogs, bounded
 effect evidence, recovery backoff and validation-only cache audits are distinct
 from normal-state polling. Recovery takes a fresh versioned baseline and never
 blindly replays stale effects. Independent input watchdogs release claims despite
-blocked action dispatch or rendering.
+blocked action dispatch or rendering. The timers a layout may use while it is
+unsettled are listed in [convergence and recovery](convergence-and-recovery.md#timers).
 
 ## Numerical requirements
 
 These are engineering acceptance requirements, **not measured guarantees for
-version 1.0.10**. The machine-readable budget and timer inventory is
+version 1.1.0**. The machine-readable budget and timer inventory is
 [the responsiveness fixture](../../leylined/Fixtures/responsiveness/inventory.json).
 
 | Path and endpoint | Requirement |

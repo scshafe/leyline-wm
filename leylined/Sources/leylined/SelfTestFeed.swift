@@ -321,6 +321,7 @@ func runFeedSelfTest() -> Int32 {
         "mode/core-world-folds-mode-epoch-and-sequence")
 
     runCacheIntegrityAuditScenarios(test: &test)
+    runProjectionUnreadableWindowScenarios(test: &test)
     runProjectionAXReadBudgetScenarios(test: &test)
     runProjectionTransientRecoveryScenarios(test: &test)
     runTargetedProjectionScenarios(test: &test)
@@ -345,11 +346,28 @@ private final class TargetedFeedWindowFixture: TargetedProjectionWindowReading, 
     var freshOverride: Result<ProjectionWindowHandle, ProjectionObservationFailure>?
     var supportsCacheAudit = false
     var retirementInventoryOverride: ProjectionWindowInventory?
+    /// Visible windows the application does not list, by the window server's owner.
+    var unlisted: [Int64: ProjectionWindowOwner] = [:]
+    var sampledOwners: [Int64: pid_t]?
+    var unavailableOwners: [pid_t: String] = [:]
+    func visibleDesktopWindowIds() -> Set<Int64>? { sampledOwners.map { Set($0.keys) } }
+    /// Listed windows whose read fails.
+    var windowReadFailures: [Int64: ProjectionObservationFailure] = [:]
+    var tolerations: [Set<Int64>] = []
+    /// Windows a focus read reaches although the application does not list them.
+    var focusOnly: [Int64: TargetedWindowObservation] = [:]
+    func windowId(of element: AXUIElement) -> Int64? {
+        elements.first { ObjectIdentifier($0.value) == ObjectIdentifier(element) }?.key
+    }
     func auditInventory(ignored: [ProjectionWindowHandle], beforeExternalCall: @escaping ProjectionAuditGuard)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        auditInventory(ignored: ignored, tolerating: [], beforeExternalCall: beforeExternalCall)
+    }
+    func auditInventory(ignored: [ProjectionWindowHandle], tolerating: Set<Int64>, beforeExternalCall: @escaping ProjectionAuditGuard)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
         if let failure = beforeExternalCall() { return .failure(failure) }
         if let retirementInventoryOverride { return .success(retirementInventoryOverride) }
-        return inventory(enrollOwners: { _ in .success(()) })
+        return inventory(enrollOwners: { _ in .success(()) }, tolerating: tolerating)
     }
     func auditRead(handle: ProjectionWindowHandle, beforeExternalCall: @escaping ProjectionAuditGuard)
         -> Result<TargetedWindowObservation, ProjectionObservationFailure> {
@@ -381,13 +399,28 @@ private final class TargetedFeedWindowFixture: TargetedProjectionWindowReading, 
 
     func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>)
         -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
+        inventory(enrollOwners: enrollOwners, tolerating: [])
+    }
+    /// The live reader's rule through the same helper: an unlisted visible window
+    /// fails the read unless the caller tolerates that exact ID.
+    func inventory(enrollOwners: (Set<pid_t>) -> Result<Void, ProjectionObservationFailure>, tolerating: Set<Int64>)
+        -> Result<ProjectionWindowInventory, ProjectionObservationFailure> {
         inventoryCalls += 1
+        tolerations.append(tolerating)
         if case .failure(let failure) = enrollOwners(Set(records.values.map(\.pid))) { return .failure(failure) }
         if let inventoryFailure { return .failure(inventoryFailure) }
+        let scoped = Set(unlisted.keys.filter { sampledOwners?[$0] == unlisted[$0]?.pid })
+        let split = projectionSplitUnresolvedWindows(Set(unlisted.keys), tolerated: tolerating.union(scoped), owners: unlisted)
+        guard split.required.isEmpty else {
+            return .failure(.init(code: "world_visible_window_set_incomplete:fixture", unresolvedWindowIds: split.required,
+                                  unresolvedOwners: unlisted.filter { split.required.contains($0.key) }))
+        }
         return .success(.init(handles: records.keys.sorted().compactMap { id in
             guard let record = records[id], let element = elements[id] else { return nil }
             return ProjectionWindowHandle(element: element, pid: record.pid, windowId: id)
-        }, visibleWindowIds: Set(records.keys), ownerPids: Set(records.values.map(\.pid))))
+        }, visibleWindowIds: Set(records.keys), ownerPids: Set(records.values.map(\.pid)),
+           unreadWindows: split.left, ownerNames: Dictionary(uniqueKeysWithValues: Set(records.values.map(\.pid)).map { ($0, "Fixture app") }),
+           unavailableOwners: unavailableOwners, sampledOwners: sampledOwners))
     }
 
     func focusedElement(pid: pid_t) -> Result<AXUIElement?, ProjectionObservationFailure> {
@@ -398,8 +431,9 @@ private final class TargetedFeedWindowFixture: TargetedProjectionWindowReading, 
     func read(element: AXUIElement?, pid: pid_t, expectedWindowId: Int64?)
         -> Result<TargetedWindowObservation, ProjectionObservationFailure> {
         if let readFailure { return .failure(readFailure) }
+        if let id = expectedWindowId ?? focusedId, let failure = windowReadFailures[id] { return .failure(failure) }
         guard let element, let id = expectedWindowId ?? focusedId,
-              let record = records[id], let current = elements[id],
+              let record = records[id] ?? focusOnly[id], let current = elements[id],
               ObjectIdentifier(element) == ObjectIdentifier(current) else {
             return .failure(.init(code: "fixture_target_unavailable"))
         }
@@ -441,6 +475,7 @@ private final class TargetedFeedSpaceFixture: ProjectionSpaceObserving, @uncheck
     /// Windows on a Space created after the baseline: no context, still on a Space.
     var unbaselined: Set<Int64> = []
     var unavailable = false
+    var unavailableDisplays = Set<String>()
     var baselineCalls = 0
     var contextCalls = 0
     var currentContextCalls = 0
@@ -461,13 +496,16 @@ private final class TargetedFeedSpaceFixture: ProjectionSpaceObserving, @uncheck
         guard !unavailable, let context = contexts[windowId] else {
             return .failure(.init(code: "independent_window_space_unknown_or_ambiguous"))
         }
+        if unavailableDisplays.contains(context.displayId) {
+            return .failure(.init(code: "independent_window_space_unknown_or_ambiguous", unavailableDisplay: context.displayId))
+        }
         return .success(context)
     }
     func currentContexts() -> Result<[ProjectionSpaceContext], ProjectionObservationFailure> {
         currentContextCalls += 1
         guard !unavailable else { return .failure(.init(code: "independent_current_display_space_unavailable")) }
         let grouped = Dictionary(grouping: contexts.values, by: \.displayId)
-        return .success(grouped.keys.sorted().compactMap { grouped[$0]?.first })
+        return .success(grouped.keys.sorted().filter { !unavailableDisplays.contains($0) }.compactMap { grouped[$0]?.first })
     }
     func occupiesSpace(windowId: Int64) -> Bool { contexts[windowId] != nil || unbaselined.contains(windowId) }
 }
@@ -476,6 +514,7 @@ private final class TargetedFeedWorldObserverFixture: ProjectionWorldObserving, 
     var onEvent: (@Sendable (AccessibilityFocusEvent) -> Void)?
     var windowIds: Set<Int64> = []
     var nextFailure: ProjectionObservationFailure?
+    var unavailableOwners: [pid_t: String] = [:]
     var begins = 0
     var activeGeneration: UInt64 = 0
     var stops = 0
@@ -536,7 +575,7 @@ private final class TargetedLifetimeFixture {
     var app: ProjectionApplication { .init(pid: pid, name: "Lifetime fixture") }
     var token: UInt64? { snapshots.windowGenerations[String(id)] }
 
-    init(_ rows: [JSONValue], core: CoreServer? = nil) {
+    init(_ rows: [JSONValue], core: CoreServer? = nil, unreadableGraceNanos: UInt64 = ProjectionUnreadableWindows.graceNanos) {
         reader = TargetedFeedWindowFixture(rows)
         spaces = TargetedFeedSpaceFixture(rows)
         id = reader.records.keys.min()!
@@ -546,7 +585,8 @@ private final class TargetedLifetimeFixture {
             spaces: spaces, worldObserver: worldObserver, identityIsCurrent: { reader.isCurrent($0) },
             elementsMatch: { ObjectIdentifier($0) == ObjectIdentifier($1) },
             sessionAvailable: { session.available.load(ordering: .acquiring) },
-            sessionGeneration: { session.generation.load(ordering: .acquiring) })
+            sessionGeneration: { session.generation.load(ordering: .acquiring) },
+            unreadableGraceNanos: unreadableGraceNanos)
         let snapshots = snapshots, operations = operations, deliveries = deliveries
         feed = ProjectionInputFeed(observer: observer, captureTargeted: { snapshots.capture($0) },
             executeOnObservationLane: { operations.enqueue($0) }, onHealthChanged: { core?.updateFocusObserverHealth($0) },
@@ -815,6 +855,343 @@ private func runTargetedIgnoredRetainedHandleScenarios(rows: [JSONValue], test: 
 
 /// Independent failure/reuse/recovery episodes drive actual resolver and cached
 /// partition admission. Every episode starts with nonzero lifetime authority.
+/// A window the layout gave up on is observed like any other and is not eligible.
+/// It stays so through every later read until it closes or the operator starts again.
+private func runTargetedSetAsideScenarios(rows: [JSONValue], test: inout SelfTest) {
+    let scenario = TargetedLifetimeFixture(rows)
+    defer { scenario.finish() }
+    let id = scenario.id, pid = scenario.pid, other = scenario.reader.records.keys.max()!
+    func row(_ window: Int64) -> JSONValue? {
+        scenario.deliveries.all.last?["windows"]?.arrayValue?.first { $0.at(path: "window_id")?.intValue == window }
+    }
+    func complete() -> Bool { scenario.deliveries.all.last?["observation"]?.at(path: "world_complete") == .bool(true) }
+    func resolves(_ window: Int64) -> Bool {
+        if case .success = scenario.snapshots.resolveWindow(windowId: window, observerGeneration: scenario.feed.currentGeneration) { return true }
+        return false
+    }
+    let reason = "targeted_evidence_timeout"
+    let eligibleBefore = row(id)?.at(path: "eligible") == .bool(true) && resolves(id)
+    let wrongOwner = scenario.snapshots.setWindowAside(windowId: id, pid: pid + 1, reason: reason)
+    let unknownWindow = scenario.snapshots.setWindowAside(windowId: id + 1_000, pid: pid, reason: reason)
+    let aside = scenario.snapshots.setWindowAside(windowId: id, pid: pid, reason: reason)
+    let repeated = scenario.snapshots.setWindowAside(windowId: id, pid: pid, reason: reason)
+    let enumerations = scenario.reader.inventoryCalls
+    scenario.feed.windowSetAside()
+    test.check(eligibleBefore && !wrongOwner && !unknownWindow && aside && !repeated
+        && scenario.deliveries.all.last?["event"] == .string("window_set_aside")
+        && row(id)?.at(path: "eligible") == .bool(false) && row(id)?.at(path: "managed") == .bool(false)
+        && row(id)?.at(path: "set_aside") == .string(reason)
+        && row(other)?.at(path: "eligible") == .bool(true) && row(other)?.at(path: "set_aside") == nil
+        && complete() && !resolves(id) && resolves(other) && scenario.reader.inventoryCalls == enumerations,
+        "window-set-aside/one-window-stops-being-eligible-and-the-world-stays-complete-without-an-enumeration")
+    scenario.feed.unsettledRecovery(frontmost: scenario.app)
+    let afterRetryRead = row(id)?.at(path: "eligible") == .bool(false) && row(id)?.at(path: "set_aside") == .string(reason) && complete()
+    scenario.recover()
+    test.check(afterRetryRead && row(id)?.at(path: "eligible") == .bool(false) && row(other)?.at(path: "eligible") == .bool(true)
+        && complete() && scenario.snapshots.setAsideWindowIds == [id],
+        "window-set-aside/a-full-fresh-read-keeps-the-window-set-aside")
+    scenario.snapshots.clearSetAside()
+    scenario.recover()
+    test.check(row(id)?.at(path: "eligible") == .bool(true) && row(id)?.at(path: "set_aside") == nil
+        && scenario.snapshots.setAsideWindowIds.isEmpty && resolves(id),
+        "window-set-aside/an-operator-start-tries-the-window-again")
+    let again = scenario.snapshots.setWindowAside(windowId: id, pid: pid, reason: reason)
+    scenario.worldObserver.emit(.focusedWindowDestroyed, pid: pid, generation: scenario.worldObserver.activeGeneration,
+        element: scenario.reader.elements[id], windowId: id)
+    scenario.operations.runOne()
+    test.check(again && scenario.snapshots.setAsideWindowIds.isEmpty && row(id) == nil,
+        "window-set-aside/the-entry-ends-when-the-window-closes")
+    let last = scenario.snapshots.setWindowAside(windowId: other, pid: pid, reason: reason)
+    scenario.feed.applicationTerminated(pid: pid, frontmost: nil)
+    test.check(last && scenario.snapshots.setAsideWindowIds.isEmpty,
+        "window-set-aside/the-entry-ends-when-the-application-quits")
+}
+
+/// One visible window that Accessibility never lists, or lists and cannot read,
+/// stops holding up the desktop. A prior tile stays identified for the planner.
+private func runTargetedUnreadableWindowScenarios(rows: [JSONValue], test: inout SelfTest) {
+    func complete(_ scenario: TargetedLifetimeFixture) -> Bool {
+        scenario.deliveries.all.last?["observation"]?.at(path: "world_complete") == .bool(true)
+    }
+    func published(_ scenario: TargetedLifetimeFixture) -> [JSONValue] {
+        scenario.deliveries.all.last?["observation"]?.at(path: "unreadable_windows")?.arrayValue ?? []
+    }
+    func eligibleIds(_ scenario: TargetedLifetimeFixture) -> Set<Int64> {
+        Set((scenario.deliveries.all.last?["windows"]?.arrayValue ?? []).filter { $0.at(path: "eligible") == .bool(true) }
+            .compactMap { $0.at(path: "window_id")?.intValue })
+    }
+    let panel: Int64 = 9_001
+    let owner = ProjectionWindowOwner(pid: 7_700, name: "Browser")
+
+    // Never listed: three failed reads, then the read finishes without it.
+    let scenario = TargetedLifetimeFixture(rows, unreadableGraceNanos: 0)
+    let members = eligibleIds(scenario), tokens = scenario.snapshots.windowGenerations
+    scenario.reader.unlisted[panel] = owner
+    scenario.recover()
+    let first = !complete(scenario) && published(scenario).isEmpty
+        && scenario.deliveries.all.last?["observation"]?.at(path: "unreadable_pending.\(panel).reads")?.intValue == 1
+    scenario.feed.unsettledRecovery(frontmost: scenario.app)
+    let second = !complete(scenario) && scenario.snapshots.unreadableWindowIds.isEmpty
+    let before = scenario.reader.inventoryCalls
+    scenario.feed.unsettledRecovery(frontmost: scenario.app)
+    test.check(first && second && complete(scenario) && scenario.reader.inventoryCalls == before + 2
+        && scenario.reader.tolerations.suffix(2) == [[], [panel]]
+        && scenario.snapshots.unreadableWindowIds == [panel] && eligibleIds(scenario) == members && members.count == 2
+        && published(scenario).count == 1 && published(scenario).first?.at(path: "window_id")?.intValue == panel
+        && published(scenario).first?.at(path: "app")?.stringValue == "Browser"
+        && published(scenario).first?.at(path: "pid")?.intValue == 7_700
+        && published(scenario).first?.at(path: "reason")?.stringValue == "world_visible_window_set_incomplete",
+        "unreadable-window/a-window-accessibility-never-lists-is-left-out-after-three-reads-and-the-rest-is-complete")
+    test.check(tokens.count == 2 && scenario.snapshots.windowGenerations.count == 2,
+        "unreadable-window/the-readable-windows-are-all-still-present")
+
+    // The window leaves the visible set without closing (another Space, a hidden
+    // application): the record stays, and its return costs no second wait.
+    scenario.reader.unlisted[panel] = nil
+    scenario.spaces.unbaselined.insert(panel)
+    scenario.recover()
+    let away = complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel]
+    scenario.reader.unlisted[panel] = owner
+    let readsBefore = scenario.reader.inventoryCalls
+    scenario.recover()
+    test.check(away && complete(scenario) && scenario.reader.inventoryCalls == readsBefore + 1
+        && scenario.snapshots.unreadableWindowIds == [panel],
+        "unreadable-window/a-window-that-left-the-visible-set-and-came-back-costs-no-second-wait")
+    scenario.spaces.unbaselined.remove(panel)
+
+    // The left-out window takes focus and a focus read reaches it: no row is built,
+    // nothing holds focus and the world stays complete.
+    let template0 = scenario.reader.records[scenario.id]!
+    scenario.reader.focusOnly[panel] = TargetedWindowObservation(windowId: panel, pid: template0.pid, frame: template0.frame,
+        role: "AXWindow", subrole: "AXStandardWindow", title: "Panel", resizable: true, movable: true, minimized: false, onscreen: true)
+    scenario.reader.elements[panel] = AXUIElementCreateApplication(template0.pid)
+    let priorFocus = scenario.reader.focusedId
+    scenario.reader.focusedId = panel
+    scenario.feed.applicationActivated(scenario.app)
+    let focusedPanel = complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel]
+        && eligibleIds(scenario) == members && scenario.deliveries.all.last?["focus"] == .null
+    scenario.recover()
+    test.check(focusedPanel && complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel] && eligibleIds(scenario) == members,
+        "unreadable-window/a-focus-read-that-reaches-the-left-out-window-builds-no-row-and-keeps-the-world-complete")
+    scenario.reader.focusedId = priorFocus
+    scenario.reader.focusOnly[panel] = nil; scenario.reader.elements[panel] = nil
+    scenario.feed.applicationActivated(scenario.app)
+
+    // A different unlisted window is not covered by the first one's record.
+    let stranger = panel + 1
+    scenario.reader.unlisted[stranger] = ProjectionWindowOwner(pid: 7_701, name: "Other")
+    scenario.recover()
+    test.check(!complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel]
+        && scenario.reader.tolerations.last == [panel],
+        "unreadable-window/tolerance-covers-only-the-window-it-was-earned-for")
+    scenario.reader.unlisted[stranger] = nil
+    scenario.recover()
+    let restored = complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel]
+
+    // Its own notification of leaving every Space owes the sweep that ends the record.
+    scenario.spaces.unbaselined.insert(panel)
+    let present = !scenario.snapshots.windowChangedSpace(windowId: panel)
+    scenario.spaces.unbaselined.remove(panel)
+    scenario.reader.unlisted[panel] = nil
+    let closed = scenario.snapshots.windowChangedSpace(windowId: panel)
+    scenario.feed.windowSpaceChanged(frontmost: scenario.app)
+    test.check(restored && present && closed && complete(scenario) && scenario.snapshots.unreadableWindowIds.isEmpty
+        && published(scenario).isEmpty && !scenario.snapshots.windowChangedSpace(windowId: panel),
+        "unreadable-window/the-record-ends-when-the-window-closes")
+
+    // The application starts listing it: the next full read admits it as a window.
+    scenario.reader.unlisted[panel] = owner
+    for _ in 0..<3 { scenario.feed.unsettledRecovery(frontmost: scenario.app) }
+    let asideAgain = complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel]
+    let template = scenario.reader.records[scenario.id]!
+    scenario.reader.unlisted[panel] = nil
+    scenario.reader.records[panel] = TargetedWindowObservation(windowId: panel, pid: template.pid, frame: template.frame,
+        role: "AXWindow", subrole: "AXStandardWindow", title: "Late", resizable: true, movable: true, minimized: false, onscreen: true)
+    scenario.reader.elements[panel] = AXUIElementCreateApplication(template.pid)
+    scenario.spaces.contexts[panel] = scenario.spaces.contexts[scenario.id]
+    scenario.recover()
+    test.check(asideAgain && complete(scenario) && scenario.snapshots.unreadableWindowIds.isEmpty
+        && eligibleIds(scenario) == members.union([panel]),
+        "unreadable-window/a-window-that-becomes-readable-is-admitted-by-the-next-full-read")
+
+    // Read once, it may hold a tile. Going unlisted reports its exact id for preservation.
+    scenario.reader.records[panel] = nil; scenario.reader.elements[panel] = nil
+    scenario.reader.unlisted[panel] = owner
+    for _ in 0..<6 { scenario.feed.unsettledRecovery(frontmost: scenario.app) }
+    test.check(complete(scenario) && scenario.snapshots.unreadableWindowIds == [panel] && eligibleIds(scenario) == members
+        && scenario.deliveries.all.last?["observation"]?.at(path: "isolated_window_ids") == .array([.int(panel)]),
+        "unreadable-window/a-window-that-was-read-once-is-identified-for-checkpoint-preservation")
+    scenario.finish()
+
+    // Inside the grace nothing is left out, however many reads fail.
+    let patient = TargetedLifetimeFixture(rows)
+    patient.reader.unlisted[panel] = owner
+    for _ in 0..<6 { patient.feed.unsettledRecovery(frontmost: patient.app) }
+    test.check(!complete(patient) && patient.snapshots.unreadableWindowIds.isEmpty
+        && (patient.deliveries.all.last?["observation"]?.at(path: "unreadable_pending.\(panel).reads")?.intValue ?? 0) >= 6,
+        "unreadable-window/inside-the-grace-the-desktop-keeps-waiting")
+    // An operator start begins the count again and keeps what was read protected.
+    patient.snapshots.clearSetAside()
+    patient.feed.unsettledRecovery(frontmost: patient.app)
+    test.check(patient.deliveries.all.last?["observation"]?.at(path: "unreadable_pending.\(panel).reads")?.intValue == 1,
+        "unreadable-window/an-operator-start-begins-the-count-again")
+    patient.finish()
+
+    // Listed, but its read fails every time: the same rule, by the window's own ID.
+    let broken = TargetedLifetimeFixture(rows, unreadableGraceNanos: 0)
+    let sheet: Int64 = 9_100
+    let base = broken.reader.records[broken.id]!
+    broken.reader.records[sheet] = TargetedWindowObservation(windowId: sheet, pid: base.pid, frame: base.frame,
+        role: "AXWindow", subrole: "AXStandardWindow", title: "Odd", resizable: true, movable: true, minimized: false, onscreen: true)
+    broken.reader.elements[sheet] = AXUIElementCreateApplication(base.pid)
+    broken.reader.windowReadFailures[sheet] = .init(code: "ax_attribute_read_failed:AXMinimized:-25205")
+    let brokenMembers = eligibleIds(broken), brokenTokens = broken.snapshots.windowGenerations
+    broken.recover()
+    let waiting = !complete(broken)
+    broken.feed.unsettledRecovery(frontmost: broken.app)
+    broken.feed.unsettledRecovery(frontmost: broken.app)
+    test.check(waiting && complete(broken) && broken.snapshots.unreadableWindowIds == [sheet]
+        && eligibleIds(broken) == brokenMembers && brokenMembers.count == 2
+        && broken.snapshots.windowGenerations == brokenTokens && brokenTokens.count == 2
+        && published(broken).first?.at(path: "reason")?.stringValue == "ax_attribute_read_failed"
+        && published(broken).first?.at(path: "app")?.stringValue == "Fixture app",
+        "unreadable-window/a-listed-window-whose-read-always-fails-is-left-out-the-same-way")
+    // It is the focused window and its read still fails: the world stays complete.
+    let brokenFocus = broken.reader.focusedId
+    broken.reader.focusedId = sheet
+    broken.feed.applicationActivated(broken.app)
+    let focusedBroken = complete(broken) && broken.snapshots.unreadableWindowIds == [sheet]
+    broken.recover()
+    test.check(focusedBroken && complete(broken) && eligibleIds(broken) == brokenMembers
+        && broken.deliveries.all.last?["focus"] == .null,
+        "unreadable-window/the-left-out-window-holding-focus-does-not-make-the-world-incomplete")
+    broken.reader.focusedId = brokenFocus
+    broken.reader.windowReadFailures[sheet] = nil
+    broken.spaces.contexts[sheet] = broken.spaces.contexts[broken.id]
+    broken.recover()
+    test.check(complete(broken) && broken.snapshots.unreadableWindowIds.isEmpty && eligibleIds(broken) == brokenMembers.union([sheet]),
+        "unreadable-window/it-is-admitted-when-its-read-succeeds")
+    broken.finish()
+
+    // A focus read reaches the unlisted window while it is still being counted: no
+    // row is built, so the window can still be left out.
+    let early = TargetedLifetimeFixture(rows, unreadableGraceNanos: 0)
+    let earlyMembers = eligibleIds(early), seed = early.reader.records[early.id]!
+    early.reader.unlisted[panel] = owner
+    early.reader.focusOnly[panel] = TargetedWindowObservation(windowId: panel, pid: seed.pid, frame: seed.frame,
+        role: "AXWindow", subrole: "AXStandardWindow", title: "Panel", resizable: true, movable: true, minimized: false, onscreen: true)
+    early.reader.elements[panel] = AXUIElementCreateApplication(seed.pid)
+    early.reader.focusedId = panel
+    early.recover()
+    early.feed.applicationActivated(early.app)
+    let noRow = !(early.deliveries.all.last?["windows"]?.arrayValue ?? []).contains { $0.at(path: "window_id")?.intValue == panel }
+    early.feed.unsettledRecovery(frontmost: early.app)
+    early.feed.unsettledRecovery(frontmost: early.app)
+    test.check(noRow && complete(early) && early.snapshots.unreadableWindowIds == [panel] && eligibleIds(early) == earlyMembers,
+        "unreadable-window/a-focus-read-during-the-count-does-not-stop-the-window-from-being-left-out")
+    early.finish()
+
+    // A failure that names no window is never tolerated.
+    let opaque = TargetedLifetimeFixture(rows, unreadableGraceNanos: 0)
+    opaque.reader.inventoryFailure = .init(code: "ax_inventory_read_failed:pid=7700:-25204")
+    for _ in 0..<6 { opaque.feed.unsettledRecovery(frontmost: opaque.app) }
+    test.check(!complete(opaque) && opaque.snapshots.unreadableWindowIds.isEmpty
+        && opaque.deliveries.all.last?["observation"]?.at(path: "unreadable_pending")?.objectValue?.isEmpty == true,
+        "unreadable-window/a-failure-that-names-no-window-leaves-nothing-out")
+    opaque.finish()
+}
+
+/// A partial world is authoritative only for the positively observed cohort.
+/// The production snapshot, registration boundary and admission checks run
+/// against the same independent sources as a live sweep.
+private func runProjectionIsolationScenarios(rows: [JSONValue], test: inout SelfTest) {
+    var second = rows[1].objectValue!
+    second["pid"] = .int(222)
+    second["display_id"] = .string("display-b")
+    second["space_key"] = .string("space:uuid:fixture-b")
+    let split = [rows[0], JSONValue.object(second)]
+    let reader = TargetedFeedWindowFixture(split)
+    let spaces = TargetedFeedSpaceFixture(split)
+    let observer = TargetedFeedWorldObserverFixture()
+    let snapshot = TargetedProjectionSnapshot(trusted: { true }, reader: reader, spaces: spaces,
+        worldObserver: observer, identityIsCurrent: { reader.isCurrent($0) },
+        elementsMatch: { ObjectIdentifier($0) == ObjectIdentifier($1) },
+        displayTopologyReader: { usable, _ in
+            .success(["display-a", "display-b"].enumerated().map { index, id in
+                .object(["display_id": .string(id), "id": .int(Int64(index + 1)),
+                         "usable_frame_known": .bool(usable[id] != nil), "usable_frame": usable[id]?.json ?? .null])
+            })
+        })
+    defer { snapshot.stop() }
+    let frame = Frame(x: 0, y: 30, w: 1200, h: 770)
+    let both = ["display-a": frame, "display-b": frame]
+    snapshot.setUsableDisplayFrames(both)
+    reader.sampledOwners = [101: 111, 103: 222]
+    func sweep() -> ProjectionWorldSnapshot {
+        snapshot.capture(.init(reason: "explicit_recovery", application: .init(pid: 111, name: "Fixture"),
+                               observerGeneration: 1, accessibilityEvent: nil))
+    }
+    func one(_ result: ProjectionWorldSnapshot, _ field: String, _ id: Int64) -> Bool {
+        result.observation["world_complete"] == .bool(true) && result.observation[field] == .array([.int(id)])
+            && result.windows.map { $0.at(path: "window_id") } == [.int(103)] && result.focus == .null
+            && result.activeContext == .null
+    }
+    let seed = sweep(), tokens = snapshot.windowGenerations
+    let reads = reader.readIds
+    let unchanged = !snapshot.windowListChanged()
+    reader.sampledOwners?[999] = 999
+    let added = snapshot.windowListChanged()
+    reader.sampledOwners?[999] = nil
+    reader.sampledOwners?[101] = nil
+    test.check(seed.windows.count == 2 && unchanged && added && snapshot.windowListChanged() && reads == reader.readIds,
+               "isolation/a-lost-creation-or-removal-is-detected-without-an-AX-read")
+    reader.sampledOwners?[101] = 111
+    reader.unavailableOwners = [111: "ax_inventory_read_failed:pid=111:-25204"]
+    let hanging = sweep()
+    test.check(one(hanging, "isolated_pids", 111) && snapshot.windowGenerations["101"] == nil
+        && snapshot.windowGenerations["103"] == tokens["103"] && observer.windowIds == [103],
+        "isolation/a-failed-owner-loses-authority-and-the-other-owner-retains-its-tile")
+    reader.unavailableOwners = [:]
+    observer.unavailableOwners = [111: "ax_window_created_registration_failed"]
+    test.check(one(sweep(), "isolated_pids", 111), "isolation/failed-lifecycle-enrollment-does-not-authorize-unobserved-windows")
+    observer.unavailableOwners = [:]
+    test.check(sweep().windows.count == 2 && snapshot.windowGenerations["101"] != tokens["101"],
+        "isolation/a-recovered-owner-reenters-with-a-new-lifetime")
+    reader.windowReadFailures[101] = .init(code: "ax_attribute_batch_read_failed:-25204")
+    let failedRead = sweep()
+    test.check(one(failedRead, "isolated_window_ids", 101) && snapshot.unreadableWindowIds.isEmpty,
+        "isolation/a-CG-corroborated-previous-tile-need-not-block-the-healthy-cohort-during-grace")
+    snapshot.clearSetAside()
+    test.check(one(sweep(), "isolated_window_ids", 101), "isolation/restart-retains-the-checkpoint-protection-of-a-missing-tile")
+    reader.windowReadFailures[103] = .init(code: "ax_attribute_batch_read_failed:-25204")
+    let empty = sweep()
+    test.check(empty.observation["world_complete"] == .bool(false)
+        && empty.observation["world_failure_code"] == .string("partial_observation_without_tileable_window"),
+        "isolation/a-partial-sweep-can-never-authorize-an-empty-layout")
+    reader.windowReadFailures = [:]
+    spaces.unavailableDisplays = ["display-a"]
+    let unknown = sweep()
+    test.check(one(unknown, "isolated_display_ids", 1) && unknown.topology.count == 1 && unknown.spaceContexts.count == 1,
+        "isolation/an-unidentified-Space-omits-only-its-display-in-all-authorizing-views")
+    spaces.unavailableDisplays = []
+    snapshot.setUsableDisplayFrames(["display-b": frame])
+    let missing = sweep()
+    test.check(one(missing, "isolated_display_ids", 1) && missing.topology.count == 1 && missing.spaceContexts.count == 1,
+        "isolation/missing-usable-frame-excludes-only-the-affected-display")
+    snapshot.setUsableDisplayFrames(both)
+    let healed = sweep()
+    test.check(healed.windows.count == 2 && healed.topology.count == 2 && healed.spaceContexts.count == 2
+        && healed.observation["isolated_display_ids"] == .array([]) && healed.observation["isolated_window_ids"] == .array([]),
+        "isolation/a-healthy-read-reinstates-the-whole-desktop")
+    let displayRows: [[String: Any]] = [
+        ["Display Identifier": "display-a", "Current Space": ["ManagedSpaceID": 1],
+         "Spaces": [["ManagedSpaceID": 1, "type": 0]]],
+        ["Display Identifier": "display-b", "Current Space": ["ManagedSpaceID": 2],
+         "Spaces": [["ManagedSpaceID": 2, "type": 0, "uuid": "fixture-b"]]]]
+    test.check((try? ProjectionSpaceBaseline.parse(displayRows).get())?.displays == ["display-b"],
+        "isolation/a-broken-Space-namespace-does-not-poison-the-other-display")
+}
+
 private func runTargetedProjectionLifetimeScenarios(test: inout SelfTest) {
     let path = SelfTestFixtures.url("feed/lifetime-scenes.json")
     guard let data = try? Data(contentsOf: path), let fixture = try? JSONValue.parse(data),
@@ -824,6 +1201,9 @@ private func runTargetedProjectionLifetimeScenarios(test: inout SelfTest) {
     runTargetedProjectionActivationScenarios(rows: rows, test: &test)
     runTargetedProjectionWindowSpaceScenarios(rows: rows, test: &test)
     runTargetedIgnoredRetainedHandleScenarios(rows: rows, test: &test)
+    runTargetedSetAsideScenarios(rows: rows, test: &test)
+    runTargetedUnreadableWindowScenarios(rows: rows, test: &test)
+    runProjectionIsolationScenarios(rows: rows, test: &test)
     for gap in ["baseline", "inventory", "observer", "trust", "off"] {
         let scenario = TargetedLifetimeFixture(rows)
         guard let old = scenario.token, old > 0 else {
