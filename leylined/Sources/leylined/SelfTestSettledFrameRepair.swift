@@ -2,6 +2,19 @@ import Foundation
 import LeylineModel
 
 func runSettledFrameRepairScenarios(test: inout SelfTest) {
+    let full = Frame(x: -292, y: -1049, w: 959, h: 1048)
+    let island = Frame(x: -281, y: -1038, w: 942, h: 1026)
+    let refused = Frame(x: full.x, y: full.y, w: island.w, h: full.h)
+    test.check(residentShrinkBridge(before: full, observed: refused, target: island) == CGSize(width: 942, height: 1025),
+        "settled-frame-repair/upper-display-refused-shrink-approaches-from-inside")
+    test.check(residentShrinkBridge(before: full, observed: island, target: island) == nil
+        && residentShrinkBridge(before: full, observed: full, target: island) == nil
+        && residentShrinkBridge(before: full, observed: Frame(x: full.x, y: full.y, w: 942, h: 1030), target: island) == nil,
+        "settled-frame-repair/no-bridge-for-landed-or-partially-clamped-size")
+    let main = Frame(x: 1, y: 31, w: 959, h: 1048)
+    test.check(residentShrinkBridge(before: main, observed: main, target: Frame(x: 1, y: 31, w: 959, h: 1026)) == nil
+        && residentShrinkBridge(before: full, observed: refused, target: Frame(x: -281, y: -1038, w: 942, h: 1025)) == nil,
+        "settled-frame-repair/no-bridge-outside-upper-display-edge-band")
     let path = SelfTestFixtures.url("feed/settled-frame-repair.json")
     guard let data = try? Data(contentsOf: path), let fixture = try? JSONValue.parse(data),
           let target = Frame.from(fixture.at(path: "target")),

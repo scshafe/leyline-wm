@@ -825,13 +825,13 @@
       "owner": "resident"
     },
     {
-      "id": "capability:fixed_border_spacing",
-      "source": "leylined/Sources/LeylineModel/BorderProjection.swift",
+      "id": "capability:independent_border_spacing",
+      "source": "leylined/Sources/LeylineModel/BorderGeometry.swift",
       "source_key": null,
       "source_id": null,
-      "source_symbol": "public static let thickness = 1",
+      "source_symbol": "public struct BorderGeometry",
       "disposition": "keep",
-      "event_source": "immutable_shipping_border_constant",
+      "event_source": "validated_appearance_snapshot",
       "generation_rule": "immutable_request_candidate_revision_observer_epoch_window_lifetime_space_display_topology",
       "failure": "explicit_refusal_missing_or_stale_evidence_never_certifies_success",
       "scenarios": [
@@ -841,11 +841,12 @@
         "hostile_ax_reads"
       ],
       "correctness_cases": [
-        "fixed_one_point",
+        "default_one_point",
         "one_shared_buffer",
         "outer_stroke_fits",
         "nested_no_double_inset",
-        "no_width_preference_or_menu_control"
+        "independent_gap_and_margin_reflow",
+        "paint_only_preserves_topology_and_frames"
       ],
       "budget_refs": [
         "lifecycle"

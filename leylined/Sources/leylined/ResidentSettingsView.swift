@@ -2,6 +2,10 @@ import AppKit
 import SwiftUI
 import LeylineModel
 
+extension Notification.Name {
+    static let leylineAppearanceChanged = Notification.Name("LeylineAppearanceChanged")
+}
+
 @MainActor
 final class ResidentSettingsPanel {
     private var panel: NSPanel?
@@ -59,6 +63,10 @@ private struct ResidentSettingsView: View {
         .padding(.vertical, 16).frame(width: 560, height: 610)
         .onAppear { reload(false); reload(true) }
         .onChange(of: appearance) { message = "" }
+        .onReceive(NotificationCenter.default.publisher(for: .leylineAppearanceChanged)) { _ in
+            if borders == nil || borders == palette { reload(true) }
+            else if PreferenceFile.read(borderPath) != borders { message = "File changed. Revert to reload." }
+        }
     }
 
     private var feedback: String {
@@ -118,17 +126,74 @@ private struct ResidentSettingsView: View {
         })
     }
 
+    private func points(_ field: BorderGeometry.Field) -> Binding<Int> {
+        Binding(get: { Int(palette[field.rawValue]?.intValue ?? 1) },
+                set: { palette[field.rawValue] = .int(Int64($0)) })
+    }
+
+    private func adjustment(_ title: String, _ field: BorderGeometry.Field) -> some View {
+        let value = points(field)
+        return HStack {
+            Text(title).frame(width: 132, alignment: .leading)
+            Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
+                   in: 0...Double(field.range.upperBound), step: 1)
+                .accessibilityLabel(title).accessibilityValue("\(value.wrappedValue) points")
+            Text("\(value.wrappedValue) pt").monospacedDigit().frame(width: 54, alignment: .trailing)
+            Stepper(title, value: value, in: field.range).labelsHidden()
+        }
+    }
+
+    private var preview: some View {
+        let geometry = BorderGeometry(store: .object(palette)) ?? .defaults
+        let focusColor = tint(.focus).wrappedValue
+        let radius = CGFloat(BorderPalette.radius(store: .object(palette)))
+        return Canvas { context, size in
+            let bounds = CGRect(origin: .zero, size: size)
+            context.fill(Path(bounds), with: .linearGradient(Gradient(colors: [
+                Color(red: 0.09, green: 0.22, blue: 0.38), Color(red: 0.14, green: 0.50, blue: 0.53)
+            ]), startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)))
+            let scale = min(1, size.height / CGFloat(2 * geometry.margin + 60))
+            context.scaleBy(x: scale, y: scale)
+            let screen = Frame(x: 0, y: 0, w: size.width / scale, h: size.height / scale)
+            guard let canvas = Geometry.inset(screen, by: Double(geometry.margin)) else { return }
+            for i in 0...1 {
+                let half = Frame(x: canvas.x + Double(i) * canvas.w / 2, y: canvas.y, w: canvas.w / 2, h: canvas.h)
+                let tile = Arrangement.insetInterior(half, canvas, Double(geometry.gap))
+                let rect = CGRect(x: tile.x, y: tile.y, width: tile.w, height: tile.h)
+                context.fill(Path(roundedRect: rect, cornerRadius: radius), with: .color(.white.opacity(i == 0 ? 0.96 : 0.72)))
+                if i == 0 && geometry.thickness > 0 {
+                    let frame = geometry.envelope(for: tile, on: screen)
+                    let width = CGFloat(geometry.thickness)
+                    let path = CGRect(x: frame.x, y: frame.y, width: frame.w, height: frame.h)
+                        .insetBy(dx: width / 2, dy: width / 2)
+                    context.stroke(Path(roundedRect: path, cornerRadius: radius), with: .color(focusColor), lineWidth: width)
+                }
+            }
+        }.frame(height: 90).clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityLabel("Two tiles with the left window focused")
+        .accessibilityValue("Border \(geometry.thickness), window spacing \(geometry.gap), screen edges \(geometry.margin) points")
+    }
+
     private var colors: some View {
         let radius = Binding(get: { BorderPalette.radius(store: .object(palette)) },
                              set: { palette["border_radius"] = .int(Int64($0)) })
         return Form {
             Section {
+                preview
+                adjustment("Border thickness", .thickness)
+                adjustment("Window spacing", .gap)
+                adjustment("Screen edges", .margin)
+                Stepper("Corner radius  \(radius.wrappedValue) pt", value: radius, in: 0...512)
+            } header: {
                 HStack {
-                    RoundedRectangle(cornerRadius: CGFloat(radius.wrappedValue))
-                        .strokeBorder(tint(.focus).wrappedValue, lineWidth: 1)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: CGFloat(radius.wrappedValue)))
-                        .frame(width: 96, height: 62).accessibilityLabel("Focus border preview")
-                    Stepper("Corner radius  \(radius.wrappedValue) pt", value: radius, in: 0...512)
+                    Text("Window layout")
+                    Spacer()
+                    Button("Island preset") {
+                        points(.thickness).wrappedValue = 2
+                        points(.gap).wrappedValue = 12
+                        points(.margin).wrappedValue = 12
+                        message = "Apply to use this layout."
+                    }.buttonStyle(.link)
                 }
             }
             Section("Border colors") {
@@ -146,6 +211,12 @@ private struct ResidentSettingsView: View {
         if tab ?? appearance {
             borders = PreferenceFile.read(borderPath)
             palette = borders ?? BorderPalette.configurationDefaults
+            for field in BorderGeometry.Field.allCases {
+                if let raw = palette[field.rawValue], !(raw.intValue.map { field.range.contains(Int($0)) } ?? false) {
+                    palette[field.rawValue] = BorderGeometry.defaults.fields[field.rawValue]
+                    message = "Invalid spacing. Apply to repair."
+                }
+            }
             if let radius = palette["border_radius"], !(radius.intValue.map { (0...512).contains($0) } ?? false) {
                 palette["border_radius"] = .int(Int64(BorderPalette.defaultRadius))
                 message = "Invalid radius. Apply to repair."
@@ -162,10 +233,12 @@ private struct ResidentSettingsView: View {
             if appearance, let borders {
                 let current = borders["colors"]?.objectValue ?? [:]
                 let values = current.merging(palette["colors"]?.objectValue ?? [:])
-                let updated = borders.merging(["colors": .object(values),
+                guard let geometry = BorderGeometry(store: .object(palette)) else { return }
+                let updated = borders.merging(geometry.fields).merging(["colors": .object(values),
                     "border_radius": .int(Int64(BorderPalette.radius(store: .object(palette))))])
                 try PreferenceFile.save(updated, over: borders, at: borderPath)
                 self.borders = updated
+                palette = updated
             } else if !appearance, let original, input.valid {
                 let updated = original.merging(input.fields)
                 try PreferenceFile.save(updated, over: original, at: inputPath)

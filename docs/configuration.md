@@ -40,25 +40,36 @@ swap, drop, rotate and restart. Modifier values 0 through 3 select ⌃⌥⇧⌘,
 at startup. Correct the file and choose Revert. Global and per-Space management
 choices remain separate.
 
-**Appearance** offers a focus preview, the corner radius and five color wells.
+## Appearance in 1.5
 
-## Border width and spacing
+The three independent measurements in **Settings → Appearance** use whole
+logical points. All three default to 1. **Island preset** stages 2/12/12.
+Review the two-window preview and choose **Apply** to use it.
 
-Borders are fixed at **1 point**. This controls the outside stroke, the display-edge
-allowance and the shared buffer between neighbouring tiled windows. A neighbouring
-pair shares one width rather than reserving two widths. Nested regions do not add
-a second gap. Window edges are rounded together so the final tile and border reach
-the display edge.
+| Setting | Key | Range | Effect |
+|---|---|---|---|
+| Border thickness | `border_thickness` | 0–12 | Width of the ring. Zero hides rings. |
+| Window spacing | `window_gap` | 0–64 | Total gap between adjacent window frames. |
+| Screen edges | `screen_edge_gap` | 0–64 | Margin inside each usable display edge. |
 
-Leyline fills each display below the menu bar/notch through the bottom and side
-edges. A visible Dock may overlay windows; Leyline does not reserve a Dock strip or
+A 2-point ring in a 12-point gap leaves 10 points of desktop between the
+focused window and its neighbor. A thicker ring draws the excess inside the
+window if it runs out of room. Changing thickness leaves tile positions alone.
+Changing either gap recalculates the layout. App minimum sizes can constrain
+the available space.
+
+The margin starts below the menu bar or notch. A visible Dock may overlay
+windows. Leyline does not reserve a Dock strip or
 change Dock preferences. Turning management OFF removes its borders.
 
-To adjust corner rounding or role colors, create or edit
+You can also edit
 `~/.config/leyline/config/borders.json`:
 
 ```json
 {
+  "border_thickness": 1,
+  "window_gap": 1,
+  "screen_edge_gap": 1,
   "border_radius": 12,
   "colors": {
     "focus": "0xff39ff14",
@@ -70,12 +81,12 @@ To adjust corner rounding or role colors, create or edit
 }
 ```
 
-`border_radius` (0–512) controls corner rounding. Colors use `0xAARRGGBB`; a
-missing or malformed color uses its default. An unparseable file, a non-object, a
-file over 64 KiB or an out-of-range radius blocks readiness until corrected. File
-replacement is observed while running. Border width and spacing have no override;
-a `width` key from an earlier build, or `global_gutter_width` in the settings file,
-is ignored.
+`border_radius` (0–512) controls corner rounding. Colors use `0xAARRGGBB`.
+A missing or malformed color uses its default. At startup, invalid geometry,
+an unreadable file, a non-object or a file over 64 KiB blocks readiness.
+Invalid edits after startup retain the last valid appearance and spacing.
+Correct the file and choose Revert to reload. Leyline ignores legacy `width`
+and `global_gutter_width` settings.
 
 ## Management preferences
 

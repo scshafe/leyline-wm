@@ -7,8 +7,7 @@ Recovery app remains available when the resident is unresponsive.
 - Native Settings for shortcuts, edge drags, minimum learning, colors and corner radius.
 - Automatic tiling with directional focus, shared-boundary resize and previewed moves.
 - Independent ON/OFF state for each desktop Space, toggled with **Hyper + A**.
-- Fixed **1-point** borders with configurable colors, one shared gap between
-  neighbours, and just enough room at display edges.
+- Independent border thickness, window spacing and screen margins with a live preview.
 - A menu-bar icon per focused Space: empty when OFF, green when ON, red on errors.
 - Full display coverage below the menu bar/notch, including the Dock area.
 - Local configuration and layout state. Signed builds can check GitHub for updates.

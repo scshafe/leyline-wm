@@ -15,8 +15,7 @@ final class ResidentActionController: @unchecked Sendable {
     private let axPort: ResidentAXPort
     private let journal: ResidentEffectorFileJournal
     private let gap: Int
-    /// Pure model fixtures can provide their declared canvas reservation.
-    /// Production leaves this nil so the fixed border width owns all edge spacing.
+    /// Startup fallback until the first validated configuration snapshot.
     private let outerGap: Int?
     private var latest: CoreCommittedSnapshot
     private var desired: JSONValue
@@ -863,7 +862,7 @@ final class ResidentActionController: @unchecked Sendable {
     }
 
     /// Palette configuration is event-delivered and checked before admission.
-    /// Missing files use the standard palette and fixed 1-point spacing.
+    /// Missing files use the standard palette and default 1-point spacing.
     func setGeometryError(_ code: String?) {
         lock.lock(); let changed = geometryAvailable != (code == nil); geometryAvailable = code == nil
         if changed { admissionGeneration &+= 1 }; lock.unlock()
@@ -1432,6 +1431,9 @@ final class ResidentActionController: @unchecked Sendable {
         // `context.complete` already requires a usable frame for every listed display
         // (`JSONValue.worldComplete`); planning additionally needs at least one display.
         let usableKnown = !displays.isEmpty
+        let spacing = raw.at(path: "layout_spacing")
+        let inner = spacing?.at(path: "gap") ?? .int(Int64(gap))
+        let outer = spacing?.at(path: "outer_gap") ?? .int(Int64(outerGap ?? gap))
         func actualUUID(_ context: JSONValue) -> JSONValue {
             if let explicit = context.at(path: "space_uuid") { return explicit }
             guard let key = context.at(path: "space_key")?.stringValue, !key.contains("runtime:") else { return .null }
@@ -1472,7 +1474,7 @@ final class ResidentActionController: @unchecked Sendable {
             "space_enabled": .bool(context.spaceEnabled), "active_space_key": (holdsSource ? heldSpace : context.activeSpaceKey).map(JSONValue.string) ?? .null,
             "observer_generation": .int(Int64(clamping: context.observerGeneration)),
             "topology_revision": .int(Int64(clamping: context.topologyRevision)),
-            "topology": .object(["displays": .array(displays), "gap": .int(Int64(gap)), "outer_gap": .int(Int64(outerGap ?? gap))]),
+            "topology": .object(["displays": .array(displays), "gap": inner, "outer_gap": outer]),
             "observation": raw.at(path: "observation") ?? .null,
             "space_contexts": .array(contexts), "observer_epoch": raw.at(path: "observer_epoch") ?? .null,
             "model_state_revision": raw.at(path: "model_state_revision") ?? .null,

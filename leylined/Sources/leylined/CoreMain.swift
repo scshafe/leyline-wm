@@ -289,7 +289,8 @@ func runCore(_ args: [String]) -> Int32 {
     }
 
     let actions = ResidentActionController(server: server, snapshots: snapshots,
-        observationQueue: observationQueue, journal: journal, gap: BorderPalette.thickness,
+        observationQueue: observationQueue, journal: journal, gap: BorderGeometry.defaults.gap,
+        outerGap: BorderGeometry.defaults.margin,
         pointerHeld: { CGEventSource.buttonState(.combinedSessionState, button: .left) })
     let services: CoreRuntimeServices
     do {

@@ -130,7 +130,8 @@ The menu's status row shows readiness or the reason management is unavailable. T
 next row turns management off or on for the focused Space, like Hyper + A. The
 **Windows** submenu includes every managed window on the captured Space,
 including a window obscured by crowding. Selecting one reveals and focuses it.
-Borders and their shared spacing are fixed at 1 point.
+Open **Settings → Appearance** to adjust borders, window spacing and screen edges.
+Choose **Island preset** and **Apply** for a two-point ring and twelve-point gaps.
 
 If keyboard handling stalls, Leyline releases its shortcuts and any active mode so
 keys reach applications again. A notice ("Leyline released keyboard shortcuts…")

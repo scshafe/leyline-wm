@@ -42,6 +42,23 @@ struct ResidentEnhancedInterface: Sendable {
     func restore(_ pid: pid_t) { _ = write(pid, true) }
 }
 
+/// On a display above the primary, AppKit can acknowledge a shrink but
+/// keep the old height when the new bottom would fall in the last 24
+/// points above Quartz y=0. Approach from below the requested height
+/// only after observing that exact refusal. The next write uses the goal.
+func residentShrinkBridge(before: Frame, observed: Frame, target: Frame) -> CGSize? {
+    let boundary = -24.0
+    let height = boundary - observed.y
+    guard target.maxY <= 0, observed.y + target.h > boundary,
+          observed.y + target.h <= 0, height > 0,
+          before.h - target.h > ResidentEffector.unchangedTolerance,
+          abs(observed.h - before.h) <= ResidentEffector.unchangedTolerance,
+          abs(observed.w - target.w) <= ResidentEffector.unchangedTolerance,
+          abs(observed.y - before.y) <= ResidentEffector.unchangedTolerance,
+          abs(observed.x - before.x) <= ResidentEffector.unchangedTolerance else { return nil }
+    return CGSize(width: observed.w, height: height)
+}
+
 enum ResidentFrameRepair {
     /// A frame that moved no more than this since the write has settled.
     static let settledTolerance = 1.0
@@ -458,14 +475,14 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                     }
                     return nil
                 }
-                func issueSize() -> String? {
+                func issueSize(intermediate: AXValue? = nil) -> String? {
                     guard authorizedGeneration(launch) != nil else { return "effect_invalidated_between_frame_writes" }
                     guard let identity = liveProjectionAXWindowIdentity(current.handle.element),
                           identity.windowId == CGWindowID(handle.windowId), identity.pid == handle.pid else {
                         return "effect_identity_invalidated"
                     }
                     let issueStamp = DispatchTime.now().uptimeNanoseconds, sizeBefore = current.observation.frame
-                    let sizeError = AXUIElementSetAttributeValue(current.handle.element, kAXSizeAttribute as CFString, sizeValue)
+                    let sizeError = AXUIElementSetAttributeValue(current.handle.element, kAXSizeAttribute as CFString, intermediate ?? sizeValue)
                     if sizeError == .success {
                         recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp)
                     } else {
@@ -475,6 +492,8 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                         recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp,
                                       boundary: "late_answer_readback")
                     }
+                    // Only the requested size may supply minimum evidence.
+                    if intermediate != nil { return nil }
                     if let generation = authorizedGeneration(launch),
                        let lifetime = request.windowGenerations[id], lifetime > 0,
                        let space = request.windowSpaceKeys[id], let display = request.windowDisplayIDs[id],
@@ -500,6 +519,7 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                         continue
                     }
                 }
+                var needsFinalSize = false
                 if resize {
                     if let error = issueSize() {
                         guard recordFailure(error, id: id) else { return }
@@ -509,6 +529,15 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                     case .failure(let failure): fail(failure.code); return
                     case .success(let observed):
                         current = observed
+                        if !launch.repairing, request.actionID == ResidentActionIDs.worldReconcile,
+                           var bridge = residentShrinkBridge(before: before, observed: observed.observation.frame, target: target),
+                           let value = AXValueCreate(.cgSize, &bridge) {
+                            if let error = issueSize(intermediate: value) {
+                                guard recordFailure(error, id: id) else { return }
+                                continue
+                            }
+                            needsFinalSize = true
+                        }
                         move = abs(observed.observation.frame.x - target.x) > unchanged
                             || abs(observed.observation.frame.y - target.y) > unchanged
                         ResidentPerformanceTrace.shared.record("size_readback", fields: [
@@ -530,7 +559,7 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 // Cocoa AX position setters can replay their cached size. A
                 // growth anchor still counts when readback says no final move
                 // is needed: the earlier size may have used the old origin.
-                if resize && positionIssued {
+                if resize && (positionIssued || needsFinalSize) {
                     if let error = issueSize() {
                         guard recordFailure(error, id: id) else { return }
                         continue

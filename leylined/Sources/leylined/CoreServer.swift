@@ -305,7 +305,8 @@ final class CoreServer: @unchecked Sendable {
             if let layoutPass { s["layout_unsettled"] = layoutPass.updating(state.at(path: "layout_unsettled")) }
             s["interaction_invalidated"] = .bool(delta["mode"] == .string("default")
                 && ["move", "resize"].contains(state.at(path: "mode")?.stringValue ?? "default"))
-            if let topology = delta["topology"], topology != previousTopology {
+            if (delta["topology"] != nil && delta["topology"] != previousTopology)
+                || delta["event"] == .string("spacing_changed") {
                 s["topology_revision"] = .int(Int64(clamping: nextRevision))
             }
             let event = delta["event"]?.stringValue ?? ""

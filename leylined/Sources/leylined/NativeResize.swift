@@ -60,6 +60,7 @@ struct NativeResize: Sendable {
     let display: JSONValue
     let epoch: JSONValue
     let topology: JSONValue
+    let topologyRevision: JSONValue?
     let before: Frame
     var frame: Frame
     var horizontal: Axis?
@@ -93,11 +94,13 @@ struct NativeResize: Sendable {
         guard horizontal != nil || vertical != nil else { return nil }
         self.id = id; self.owner = owner; self.generation = generation
         self.space = space; self.display = display; self.epoch = epoch; self.topology = topology
+        topologyRevision = world.at(path: "topology_revision")
         before = f; frame = f
     }
 
     func matches(_ world: JSONValue) -> Bool {
-        guard world.at(path: "observer_epoch") == epoch, world.at(path: "topology") == topology,
+        guard world.at(path: "topology_revision") == topologyRevision,
+              world.at(path: "observer_epoch") == epoch, world.at(path: "topology") == topology,
               world.at(path: "mode") == .string("default"),
               let row = world.at(path: "windows")?.arrayValue?.window(id) else { return false }
         return row.isLiveEnabledWindow && row.at(path: "pid") == .int(owner)

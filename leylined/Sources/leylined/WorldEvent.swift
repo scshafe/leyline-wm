@@ -20,7 +20,7 @@ enum WorldEvent {
     /// Observations that schedule a world reconcile by themselves.
     static let reconcileTriggers: Set<String> = [
         "world_seed", "application_visibility_changed", "space_changed", "window_space_changed", "space_activation_changed",
-        "topology_changed", "wake_recovery", "explicit_recovery", "app_terminated", "window_set_aside",
+        "topology_changed", "wake_recovery", "explicit_recovery", "app_terminated", "window_set_aside", "spacing_changed",
     ]
 
     /// Complete baselines followed by a validation-only cache audit.
@@ -38,7 +38,7 @@ enum WorldEvent {
 
     /// Space or lifetime changes that end an interaction at the server.
     static let spaceOrLifetimeFence: Set<String> = [
-        "app_terminated", "space_changed", "window_space_changed", "topology_changed",
+        "app_terminated", "space_changed", "window_space_changed", "topology_changed", "spacing_changed",
     ]
 
     /// The controller additionally cancels every in-flight effect on lifecycle

@@ -30,7 +30,7 @@ func validateResponsivenessInventory(_ inventory: JSONValue, root: String) -> [S
     if inventory.at(path: "source_inventory_counts.native_actions")?.intValue != Int64(nativeIDs.count) {
         errors.append("source_count_mismatch_native_actions")
     }
-    let requiredCapabilities: Set<String> = ["windows_selection", "status_icon", "fixed_border_spacing",
+    let requiredCapabilities: Set<String> = ["windows_selection", "status_icon", "independent_border_spacing",
         "exact_move_preview", "move_confirmation_identity", "settled_clamp_learning", "native_performance_trace"]
     let capabilityRows = rows.filter { $0.at(path: "id")?.stringValue?.hasPrefix("capability:") == true }
     let capabilityIDs = Set(capabilityRows.compactMap { $0.at(path: "id")?.stringValue }.map { String($0.dropFirst(11)) })

@@ -886,6 +886,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 configuration: loaded.errorCode == nil ? .object([:]) : nil)
         }
         guard let object = loaded.object,
+              BorderGeometry(store: .object(object)) != nil,
               object["border_radius"] == nil || ((object["border_radius"]?.intValue).map { (0...512).contains($0) } ?? false) else {
             return ResidentSettingsSnapshot(spacesEnabled: [:], desiredRunning: true, present: true,
                 errorCode: "GEOMETRY.INVALID", generation: generation)
@@ -899,16 +900,28 @@ final class CoreRuntimeServices: @unchecked Sendable {
     }
 
     private func applyGeometry(_ snapshot: ResidentSettingsSnapshot) {
+        // Keep the last valid appearance and layout active during an invalid
+        // external edit. Startup still requires a valid initial document.
+        server.updateResidentHealth(["appearance_error": snapshot.errorCode.map(JSONValue.string) ?? .null])
+        if snapshot.errorCode != nil {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .leylineAppearanceChanged, object: nil) }
+            if server.worldState.at(path: "layout_spacing") != nil { return }
+        }
         actions.setGeometryError(snapshot.errorCode)
         guard snapshot.errorCode == nil, let store = snapshot.configuration else {
             _ = server.applyWorldDelta(["event": .string("geometry_invalid"),
                 "resident_unavailable_reason": snapshot.errorCode.map(JSONValue.string) ?? .string("geometry_unavailable")])
             return
         }
+        guard let geometry = BorderGeometry(store: store) else { return }
         let applied = store
-        _ = server.applyWorldDelta(["event": .string("border_palette_applied")])
+        let prior = server.worldState.at(path: "layout_spacing") ?? BorderGeometry.defaults.spacing
+        let changed = geometry.spacing != prior
+        _ = server.applyWorldDelta(["event": .string(changed ? "spacing_changed" : "border_palette_applied"),
+                                    "layout_spacing": geometry.spacing])
         DispatchQueue.main.async { [renderer, server, applied] in
             MainActor.assumeIsolated {
+                NotificationCenter.default.post(name: .leylineAppearanceChanged, object: nil)
                 renderer?.updateStore(applied)
                 let snapshot = server.committedSnapshot
                 _ = renderer?.render(plan: snapshot.borderPlan, revision: snapshot.revision)

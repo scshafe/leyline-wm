@@ -125,7 +125,7 @@ class NativeInstallationTests(unittest.TestCase):
 
     def test_no_start_install_seeds_documented_nested_border_defaults(self) -> None:
         self.install()
-        expected = {"border_radius": 12, "colors": {
+        expected = {"border_radius": 12, "border_thickness": 1, "window_gap": 1, "screen_edge_gap": 1, "colors": {
             "focus": "0xff39ff14", "resizing": "0xffff8c00", "moved": "0xff2962ff",
             "move_to": "0xffff5fa2", "drop_edge": "0xffffd400"}}
         self.assertEqual(json.loads((self.root / "config/borders.json").read_text()), expected)

@@ -181,22 +181,26 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
         guard let screenHeight = screenHeightProvider() else {
             return .failed(reason: "no_screen_available")
         }
-        let thickness = CGFloat(BorderPalette.thickness)
+        let geometry = BorderGeometry(store: store) ?? .defaults
+        let rings = geometry.thickness == 0 ? [] : plan.rings
         let radius = CGFloat(BorderPalette.radius(store: store))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let shadeBase = plan.rings.count + plan.selectionLines.count
+        let shadeBase = rings.count + plan.selectionLines.count
         let decorationCount = shadeBase + (plan.insertionPreview == nil ? 0 : 1) + plan.blockedShades.count
         while panels.count < decorationCount { panels.append(Self.makePanel()) }
 
-        for (index, ring) in plan.rings.enumerated() {
+        for (index, ring) in rings.enumerated() {
             let panel = panels[index]
             let reshow = beginPresentation(panel)
-            // The ring sits just OUTSIDE the window: outset by the stroke so
-            // its INNER edge lands on the window's outer edge.
-            let envelope = ring.envelope(thickness: Double(thickness))
+            let frame = ring.frame.roundedEdges()
+            let screen = plan.usableFrames.first {
+                frame.x >= $0.x && frame.maxX <= $0.maxX && frame.y >= $0.y && frame.maxY <= $0.maxY
+            }
+            let envelope = geometry.envelope(for: frame, on: screen)
+            let thickness = min(CGFloat(geometry.thickness), envelope.w / 2, envelope.h / 2)
             let outset = CGRect(x: envelope.x, y: envelope.y, width: envelope.w, height: envelope.h)
             // CG (top-left origin) → AppKit (bottom-left, primary screen).
             let appkit = NSRect(
@@ -216,7 +220,9 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
             show(panel, reshow: reshow)
         }
         for (index, line) in plan.selectionLines.enumerated() {
-            let panel = panels[plan.rings.count + index]
+            // The insertion indicator is still required with borders off.
+            let thickness: CGFloat = 1
+            let panel = panels[rings.count + index]
             let reshow = beginPresentation(panel)
             let horizontal = line.axis == "h"
             let cg = CGRect(x: (horizontal ? line.lower : line.coordinate) - Double(thickness),

@@ -101,6 +101,7 @@ public struct BorderBlockedShade: Equatable, Sendable {
 }
 
 public struct BorderPlan: Equatable, Sendable {
+    public fileprivate(set) var usableFrames: [Frame] = []
     public let rings: [BorderRing]
     public let selectionLines: [BorderSelectionLine]
     public let previewCandidateID: String?
@@ -121,6 +122,16 @@ public enum BorderProjection {
     /// Each phase either extends the plan or returns what was authored before
     /// it: the fallbacks are positional, and the projection suite pins them.
     public static func plan(world: JSONValue) -> BorderPlan {
+        var plan = decorations(world: world)
+        if !plan.rings.isEmpty {
+            plan.usableFrames = (world.at(path: "topology")?.arrayValue ?? []).compactMap {
+                Frame.from($0.at(path: "usable_frame"))
+            }
+        }
+        return plan
+    }
+
+    private static func decorations(world: JSONValue) -> BorderPlan {
         guard let focus = admittedFocus(world: world) else { return .empty }
         var rings = [BorderRing(windowId: focus.windowID, frame: focus.frame, role: focus.role)]
         guard let move = moveInteraction(world: world, focus: focus) else {
@@ -403,7 +414,7 @@ public enum BorderPalette {
         .dropEdge: "0xffffd400",
     ]
 
-    public static let thickness = 1
+    public static let thickness = BorderGeometry.defaults.thickness
     public static let defaultRadius = 12
 
     /// `store` is the parsed user config (`~/.config/leyline/config/borders.json`),
@@ -420,9 +431,9 @@ public enum BorderPalette {
 
     /// The nested shape `color(_:store:)` and `radius(store:)` read.
     public static var configurationDefaults: JSONObject {
-        JSONObject([("border_radius", .int(Int64(defaultRadius))),
+        BorderGeometry.defaults.fields.merging(JSONObject([("border_radius", .int(Int64(defaultRadius))),
                     ("colors", .object(JSONObject(unordered: Dictionary(uniqueKeysWithValues:
-                        defaults.map { ($0.key.rawValue, JSONValue.string($0.value)) }))))])
+                        defaults.map { ($0.key.rawValue, JSONValue.string($0.value)) }))))]))
     }
 
     public static func isWellFormedColor(_ s: String) -> Bool {

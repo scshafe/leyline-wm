@@ -403,7 +403,7 @@ func runResidentCommandsSelfTest() -> Int32 {
     let scenarios = (fixture.at(path: "scenarios")?.arrayValue ?? []).compactMap(\.stringValue)
     test.check(scenarios.count == 27 && Set(scenarios).count == 27, "resident-commands/nonempty-frozen-twenty-seven-scenario-inventory")
     runResidentGutterScenarios(fixture: fixture, test: &test)
-    runResidentFixedBorderScenarios(fixture: fixture, test: &test)
+    runResidentBorderGeometryScenarios(fixture: fixture, test: &test)
     runResidentSpacePreferenceToggleScenarios(fixture: fixture, test: &test)
     runResidentCrossGenerationGoalScenarios(test: &test)
     runResidentStateOnlyScenarios(fixture: fixture, test: &test)
@@ -1916,13 +1916,13 @@ private func runResidentSpacePreferenceToggleScenarios(fixture: JSONValue, test:
     } catch { test.check(false, "space-shortcut/native-integration: \(error)") }
 }
 
-/// Shipping spacing and renderer share the fixed 1-point width.
-private func runResidentFixedBorderScenarios(fixture: JSONValue, test: inout SelfTest) {
+/// Live spacing changes reconcile the current partition while paint edits leave it alone.
+private func runResidentBorderGeometryScenarios(fixture: JSONValue, test: inout SelfTest) {
     let path = SelfTestFixtures.path("projection/border-spacing.json")
     guard let bytes = FileManager.default.contents(atPath: path), let spacing = try? JSONValue.parse(bytes),
           let scenario = spacing.at(path: "resident_cases")?.arrayValue?.first(where: {
               $0.at(path: "width")?.intValue == Int64(BorderPalette.thickness)
-          }) else { test.check(false, "resident-border/fixed-spacing-fixture"); return }
+          }) else { test.check(false, "resident-border/default-spacing-fixture"); return }
     do {
         var configured = fixture.objectValue!; configured["gap"] = .int(Int64(BorderPalette.thickness))
         let rig = try ResidentCommandsRig(fixture: .object(configured), outerGap: nil)
@@ -1931,7 +1931,24 @@ private func runResidentFixedBorderScenarios(fixture: JSONValue, test: inout Sel
             == Frame.from(scenario.at(path: "expected_left"))
             && Frame.from(windows.first { $0.at(path: "window_id") == .int(2) }?.at(path: "frame"))
             == Frame.from(scenario.at(path: "expected_right")),
-            "resident-border/fixed-one-point-spacing-through-real-journal-and-effects")
+            "resident-border/default-one-point-spacing-through-real-journal-and-effects")
+        let geometry = BorderGeometry(store: .object(["border_thickness": .int(2), "window_gap": .int(12),
+            "screen_edge_gap": .int(12)]))!
+        let priorRevision = rig.server.worldState.at(path: "topology_revision")
+        _ = rig.server.applyWorldDelta(["event": .string("spacing_changed"), "layout_spacing": geometry.spacing])
+        let reflowed = selfTestWaitUntil(seconds: 3) {
+            let rows = rig.server.worldState.at(path: "windows")?.arrayValue ?? []
+            guard let left = Frame.from(rows.window(1)?.at(path: "frame")),
+                  let right = Frame.from(rows.window(2)?.at(path: "frame")) else { return false }
+            return left.x == 12 && left.y == 42 && right.maxX == 1188 && right.x - left.maxX == 12
+        }
+        let topologyRevision = rig.server.worldState.at(path: "topology_revision")
+        test.check(reflowed && priorRevision != topologyRevision, "resident-border/independent-gap-and-margin-reflow")
+        let count = rig.port.issued.count
+        _ = rig.server.applyWorldDelta(["event": .string("border_palette_applied"), "layout_spacing": geometry.spacing])
+        test.check(rig.waitForProcessed(rig.server.currentRevision) && rig.port.issued.count == count
+            && rig.server.worldState.at(path: "topology_revision") == topologyRevision,
+            "resident-border/paint-only-preserves-topology-and-frames")
     } catch { test.check(false, "resident-border/integration: \(error)") }
 }
 

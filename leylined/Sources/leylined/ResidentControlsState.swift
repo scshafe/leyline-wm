@@ -159,7 +159,7 @@ struct ResidentControlsState: Sendable {
                 return "The windows need more room. Move a window to another Space or drag to its smallest size to check a learned limit."
             }
             if reason.contains("geometry") || reason.contains("config") {
-                return "Check the border radius in Settings → Appearance and apply a valid value."
+                return "Check the spacing and corner radius in Settings → Appearance, then apply valid values."
             }
             if reason.contains("space") || reason.contains("display") {
                 return "Return to a desktop and focus a window after the display transition."

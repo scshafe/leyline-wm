@@ -1,5 +1,15 @@
 # Release notes
 
+## 1.5.0
+
+- **Settings → Appearance** lets you set the border thickness, space between
+  windows and screen edge spacing independently. Preview changes before applying
+  them. All three default to one point, preserving the 1.4 layout.
+- Choose **Island** for a two-point border with twelve points between windows
+  and around the screen. Changing only the border leaves window frames in place.
+- Set thickness to zero to hide borders. Where a border would extend into a
+  neighboring tile or beyond the usable screen, the excess draws inside the tile.
+
 ## 1.4.0
 
 - Customize shortcut letters, modifiers, native dragging, pressure learning,

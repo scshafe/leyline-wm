@@ -188,7 +188,9 @@ enum ResidentSpacePartitions {
             }
             var base = cached?.at(path: "arrangement") ?? ResidentPlanner.emptyArrangement
             let sameEpoch = cached?.at(path: "observer_epoch")?.stringValue == epoch
-            let sameGeometry = cached?.at(path: "display_geometry") == displayGeometry(topology, context.displayID)
+            let currentGeometry = displayGeometry(topology, context.displayID)
+            let priorGeometry = cached?.at(path: "display_geometry")
+            var sameGeometry = priorGeometry == currentGeometry
             // Validate cached structure in the geometry that authored it. A
             // Dock/usable-frame change can put valid old endpoints outside the
             // new canvas; that does not make the checkpoint corrupt.
@@ -199,6 +201,18 @@ enum ResidentSpacePartitions {
                 validationTopology = recorded
             } else { validationTopology = subset }
             guard Arrangement.allocationValid(base, topo: validationTopology) else { return refused("space_partition_shape_unsupported") }
+            // A margin edit changes the owner canvas without changing the
+            // monitor. Reuse its split ratios only for the same live Space.
+            if reconcile, sameEpoch, !sameGeometry,
+               priorGeometry?.at(path: "frame") == currentGeometry.at(path: "frame"),
+               priorGeometry?.at(path: "usable") == currentGeometry.at(path: "usable"),
+               let usable = Frame.from(currentGeometry.at(path: "usable")),
+               let old = Geometry.inset(usable, by: Project.normTopology(validationTopology).outerGap),
+               let new = Geometry.inset(usable, by: Project.normTopology(subset).outerGap),
+               min(old.w, old.h, new.w, new.h) > 0 {
+                base = Arrangement.transformedOwnerBag(base, from: old, to: new)
+                sameGeometry = true
+            }
             if !sameEpoch || !sameGeometry { base = ResidentPlanner.emptyArrangement }
             // Clear stale floors before settle can collapse a parcel. Use the full topology's
             // cap just as the planner does when stamping its final composite.
