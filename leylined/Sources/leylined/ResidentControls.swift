@@ -13,7 +13,9 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     private let onLifecycle: @Sendable (ResidentLifecycleAction) -> Void
     private let onAction: @Sendable (ResidentMenuAction) -> Void
     private var state = ResidentControlsState()
+    private let setup: ResidentSetup
     private var menuItem: NSStatusItem?
+    private var displayedIcon: ResidentStatusIconState?
     private let menu = NSMenu(title: "Leyline")
     private let spaceMenuRow = NSMenuItem(title: "Space unavailable", action: nil, keyEquivalent: "")
     private let healthRow = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
@@ -28,6 +30,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
          onAction: @escaping @Sendable (ResidentMenuAction) -> Void = { _ in }) {
         self.onToggleSpace = onToggleSpace
         self.onLifecycle = onLifecycle
+        setup = ResidentSetup(restart: onLifecycle)
         self.onAction = onAction
         super.init()
         menu.delegate = self
@@ -59,12 +62,14 @@ final class ResidentControls: NSObject, NSMenuDelegate {
         entry.button?.title = ""
         entry.button?.setAccessibilityLabel("Open Leyline menu")
         entry.menu = menu
+        setup.addMenuItems(to: menu)
         menuItem = entry
         render()
     }
 
-    func receive(revision: UInt64, world: JSONValue) {
+    func receive(revision: UInt64, world: JSONValue, inputReady: Bool = false) {
         state.receive(revision: revision, world: world)
+        if menuItem != nil { setup.receive(state: state, inputReady: inputReady) }
         render()
     }
 
@@ -81,6 +86,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
          "menu_space_key": state.toggleTarget.map { .string($0.spaceKey) } ?? .null,
          "icon_state": .string(state.iconState.rawValue),
          "desired_running": state.desiredRunning.map(JSONValue.bool) ?? .null,
+         "status_tooltip_enabled": .bool(menuItem?.button?.toolTip != nil),
          "status_item_count": .int(menuItem == nil ? 0 : 1),
          "unavailable_reason": state.unavailableReason.map(JSONValue.string) ?? .null,
          "set_aside_window_count": .int(Int64(state.setAsideWindows.count)),
@@ -90,6 +96,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         state.menuWillOpen(); render()
+        setup.refreshMenu(menu)
     }
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
@@ -112,9 +119,13 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     private func render() {
         let target = state.toggleTarget
         let enabled = state.toggleManagementEnabled
-        menuItem?.button?.image = ResidentStatusIcon.make(state.iconState)
-        menuItem?.button?.toolTip = "Leyline: " + (state.iconState == .off ? "OFF" : state.iconState == .on ? "ON" : "Error")
-        menuItem?.button?.setAccessibilityLabel("Open Leyline menu, " + state.iconState.rawValue)
+        // Re-registering a status tooltip during focus changes can leave
+        // AppKit's floating tooltip over the newly focused window.
+        if let button = menuItem?.button, displayedIcon != state.iconState {
+            displayedIcon = state.iconState
+            button.image = ResidentStatusIcon.make(state.iconState)
+            button.setAccessibilityLabel("Open Leyline menu, " + state.iconState.rawValue)
+        }
         healthRow.title = state.unavailableReason.map(ResidentControlsState.humanReason) ?? state.status
         healthRow.isEnabled = false
         setAsideRow.title = state.setAsideSummary ?? ""

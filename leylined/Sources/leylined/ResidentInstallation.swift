@@ -38,9 +38,17 @@ struct ResidentInstallationOptions {
         [root, ResidentLayout.config(root: root), ResidentLayout.runtime(root: root), ResidentLayout.sockets(root: root),
          root + "/state", ResidentLayout.state(root: root), launchAgents]
     }
+    // Sparkle needs a clean exit while replacing the app. launchd still
+    // starts it at login and relaunches it after an unexpected failure.
+    var keepAlive: Any {
+        if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {
+            return ["SuccessfulExit": false]
+        }
+        return true
+    }
     var plist: [String: Any] {
         ["Label": ResidentInstallation.label, "ProgramArguments": [executable, "core"],
-         "RunAtLoad": true, "KeepAlive": true, "ThrottleInterval": 1, "Umask": 0o077,
+         "RunAtLoad": true, "KeepAlive": keepAlive, "ThrottleInterval": 1, "Umask": 0o077,
          "ProcessType": "Interactive", "EnvironmentVariables": [
             "LEYLINE_HOME": resourceHome, "LEYLINE_ROOT": root, "LEYLINE_RUNTIME_DIR": ResidentLayout.runtime(root: root)],
          "StandardOutPath": ResidentLayout.stdoutLog(root: root),
@@ -60,6 +68,9 @@ enum ResidentInstallation {
     typealias Executor = ([String]) throws -> ResidentInstallationCommand
 
     static func parse(_ arguments: [String]) throws -> ResidentInstallationOptions {
+        if Bundle.main.bundleIdentifier == "org.leyline.preview", !arguments.contains("--plan") {
+            throw failure("PREVIEW", "Preview builds cannot change the installed service")
+        }
         let operations = residentInstallationOperations
         guard let operation = arguments.first, operations.contains(operation) else {
             throw failure("ARGUMENT_INVALID", "Expected install, uninstall or a service operation")
@@ -410,7 +421,7 @@ enum ResidentInstallation {
               let environment = plist["EnvironmentVariables"] as? [String: String],
               field("path") == path, field("program") == arguments.first,
               block("arguments") == arguments, field("minimum runtime") == "1",
-              field("properties")?.components(separatedBy: " | ").contains("keepalive") == true,
+              field("properties")?.components(separatedBy: " | ").contains("keepalive") == (plist["KeepAlive"] as? Bool == true),
               field("properties")?.components(separatedBy: " | ").contains("runatload") == true else { return false }
         let environmentLines = block("environment")
         return environment.allSatisfy { key, value in environmentLines.contains(key + " => " + value) }
@@ -438,7 +449,8 @@ enum ResidentInstallation {
               plist["StandardOutPath"] as? String == ResidentLayout.stdoutLog(root: installedRoot),
               plist["StandardErrorPath"] as? String == ResidentLayout.stderrLog(root: installedRoot),
               plist["ProcessType"] as? String == "Interactive", plist["Umask"] as? Int == 0o077,
-              plist["KeepAlive"] as? Bool == true, plist["RunAtLoad"] as? Bool == true,
+              (plist["KeepAlive"] as? Bool == true || plist["KeepAlive"] as? [String: Bool] == ["SuccessfulExit": false]),
+              plist["RunAtLoad"] as? Bool == true,
               plist["ThrottleInterval"] as? Int == 1 else { return false }
         return true
     }

@@ -1,6 +1,6 @@
 # Leyline
 
-Leyline 1.2.0 is a native macOS tiling window manager. One resident manages window
+Leyline is a native macOS tiling window manager. One resident manages window
 layout, keyboard shortcuts, borders, move previews and menu controls. An independent
 Recovery app remains available when the resident is unresponsive.
 
@@ -10,43 +10,35 @@ Recovery app remains available when the resident is unresponsive.
   neighbours, and just enough room at display edges.
 - A menu-bar icon per focused Space: empty when OFF, green when ON, red on errors.
 - Full display coverage below the menu bar/notch, including the Dock area.
-- Local configuration and layout state, with no account or network service.
+- Local configuration and layout state. Signed builds can check GitHub for updates.
 
 **Hyper** means Command + Control + Option + Shift. Mapping Caps Lock to Hyper is
 optional and handled by your keyboard remapper; Leyline does not remap it itself.
 
 ## Install
 
-Requires macOS 14 or later. Install from the [Homebrew tap](https://github.com/scshafe/homebrew-tap):
+Requires macOS 14 or later. Open the [latest release](https://github.com/scshafe/leyline-wm/releases/latest)
+and check the signing status and checksums. For releases with a notarized disk
+image, open the DMG, drag **Leyline** into Applications and open the installed app.
+The binary [Homebrew Cask](https://github.com/scshafe/homebrew-tap) uses the same
+disk image when available.
 
 ```sh
-brew install scshafe/tap/leyline
-ley install --start
+brew install --cask scshafe/tap/leyline-app
 ```
 
-Source installation needs Swift 6 or newer from Xcode Command Line Tools. Homebrew
-builds Leyline and Recovery and supplies optional CLI diagnostic dependencies.
+Open **Permissions and Diagnostics** in the menu bar. Enable Accessibility
+and Input Monitoring for the installed app, then choose **Restart Leyline**.
+After switching from a locally signed copy, you may need to remove its old
+entries in System Settings and add the new app. Updates preserve preferences
+and learned minimums.
 
-Or download the universal app archive from the [1.2.0 release](https://github.com/scshafe/leyline-wm/releases/tag/v1.2.0).
-It contains Apple silicon and Intel binaries. Extract it, then run:
-
-```sh
-./install.sh
-```
-
-This installs **Leyline.app**, **Leyline Recovery.app** and a `ley` command for your
-user account. It installs the login job without starting management. Open the
-installed Leyline app to start it, grant **Accessibility** and **Input Monitoring**
-to the resident in System Settings → Privacy & Security, then choose **Restart
-Leyline** from its menu. To start during installation, use `./install.sh --start`.
-
-A downloaded archive's signing/notarization status matters to macOS Gatekeeper.
-The prepared 1.2.0 app archive is ad-hoc signed and has not been notarized. Read
-[installation](docs/installation.md) for permissions, updates and signing details.
-
-Both installation paths preserve existing preferences and journals. See the
-[release](https://github.com/scshafe/leyline-wm/releases/tag/v1.2.0) for checksums,
-source and the app archive's actual signing status.
+For a per-user installation with a CLI, download the universal ZIP, extract it
+and run `./install.sh --start`. It installs both apps in `~/Applications` and
+the CLI in `~/.local/bin`. To build from source with Swift 6 or newer, use
+`brew install scshafe/tap/leyline` followed by `ley install --start`. Choose one
+installation method to avoid conflicts between copies of the CLI. See
+[installation](docs/installation.md) for migration, signing and removal.
 
 ## Use
 

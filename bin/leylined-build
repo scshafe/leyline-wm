@@ -28,6 +28,10 @@ if [[ "$builder_profile" == tests ]]; then export LEYLINE_BUILD_TESTS=1; else un
 # listing, so a cached manifest evaluation goes stale the moment a SelfTest*
 # file is added or removed: it would compile the new file into production.
 builder_args=(--package-path "$builder_root/leylined" --scratch-path "$builder_scratch" -c release --triple "$builder_arch-apple-macosx14.0" --manifest-cache none)
+if [[ -n "${LEYLINE_SPARKLE_SDK:-}" && "$builder_profile" == production ]]; then
+  builder_args+=(-Xswiftc -DLEYLINE_UPDATER -Xswiftc -F -Xswiftc "$LEYLINE_SPARKLE_SDK"
+    -Xlinker -F -Xlinker "$LEYLINE_SPARKLE_SDK" -Xlinker -rpath -Xlinker '@executable_path/../Frameworks')
+fi
 if (( builder_disable_sandbox )); then builder_args+=(--disable-sandbox); fi
 if [[ "$builder_profile" == production ]]; then
   builder_args+=(-Xswiftc -file-prefix-map -Xswiftc "$builder_root=/leyline"

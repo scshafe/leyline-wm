@@ -6,6 +6,9 @@ import Foundation
 extension ResidentInstallation {
     static func selfTest() -> Int32 {
         var tests = SelfTest()
+        tests.check(ResidentSetup.needsHelp("ax_untrusted") && ResidentSetup.needsHelp("resident_input_unavailable")
+            && !ResidentSetup.needsHelp(nil) && !ResidentSetup.needsHelp("session_locked"),
+            "installation/permission-guidance-only-for-missing-grants")
         let base = NSTemporaryDirectory() + "/leyline-installation-" + UUID().uuidString
         do {
             try createPrivateDirectory(base)
@@ -19,6 +22,12 @@ extension ResidentInstallation {
                 result.start = start
                 return result
             }
+            let updater = try options("updater")
+            var policy = updater.plist
+            policy["KeepAlive"] = ["SuccessfulExit": false]
+            tests.check(ownedPlist(policy, root: updater.root), "installation/recognize-sparkle-restart-policy")
+            policy["KeepAlive"] = ["SuccessfulExit": false, "NetworkState": true]
+            tests.check(!ownedPlist(policy, root: updater.root), "installation/reject-foreign-restart-policy")
             func report(_ options: ResidentInstallationOptions, plist: [String: Any]? = nil, running: Bool = true) -> String {
                 let value = plist ?? options.plist
                 let arguments = value["ProgramArguments"] as! [String]

@@ -1,4 +1,7 @@
 {
   "public_repository": "https://github.com/scshafe/leyline-wm",
-  "homebrew_repository": "https://github.com/scshafe/homebrew-tap"
+  "homebrew_repository": "https://github.com/scshafe/homebrew-tap",
+  "sparkle_version": "2.11.1",
+  "sparkle_sha256": "d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98",
+  "update_public_key": "JO5UQiPmzdURwFwS+S/QrkWPii3gSmykcvHK4SBwbto="
 }

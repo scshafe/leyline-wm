@@ -82,6 +82,7 @@ case "self-test":
     }
 #endif
 case nil:
+    if Bundle.main.bundleURL.pathExtension == "app" { exit(launchResidentApplication()) }
     exit(runResidentInstallation(["install", "--start"]))
 case let .some(unknown):
     FileHandle.standardError.write(Data("leylined: unknown subcommand '\(unknown)'\n".utf8))

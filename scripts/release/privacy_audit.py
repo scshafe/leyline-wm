@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit public files for private metadata; never print matching private values."""
 from __future__ import annotations
-import argparse, getpass, json, re, subprocess
+import argparse, getpass, hashlib, json, re, subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -62,7 +62,7 @@ def private_tokens(repository: Path) -> set[str]:
     return {t for t in tokens if len(t) > 3 and t.lower() not in {"runner", "leyline contributors", "contributors@leyline.invalid"}}
 
 
-def audit(root: Path, deny: set[str] | None = None, fresh_history: bool = False) -> list[dict[str, str]]:
+def audit(root: Path, deny: set[str] | None = None, fresh_history: bool = False, project_policy: Path | None = None) -> list[dict[str, str]]:
     """Inspect a source/export/app tree, including literal strings in Mach-O."""
     findings: list[dict[str, str]] = []
     if fresh_history:
@@ -79,7 +79,7 @@ def audit(root: Path, deny: set[str] | None = None, fresh_history: bool = False)
             if not keys.issubset(allowed): findings.append({"path":".git/config","code":"unexpected_git_configuration"})
         except ValueError: findings.append({"path":".git","code":"git_verification_failed"})
     token_patterns = [re.compile(rb"(?<![a-z0-9])" + re.escape(t.encode()) + rb"(?![a-z0-9])", re.I) for t in (deny or set())]
-    public_identifiers=public_project_identifiers(root)
+    public_identifiers=public_project_identifiers(project_policy or root)
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         if fresh_history and relative.parts[0]==".git": continue
@@ -103,7 +103,12 @@ def audit(root: Path, deny: set[str] | None = None, fresh_history: bool = False)
         for identifier in sorted(public_identifiers,key=len,reverse=True):
             identity_data=re.sub(re.escape(identifier)+rb'(?=$|[/\s"\'<>).?#])',b'<public-project>',identity_data)
         if any(pattern.search(identity_data) for pattern in token_patterns): codes.add("personal_identifier")
+        # Preserve the upstream attribution verbatim. This exemption is only
+        # for the public contact in the byte-exact Sparkle 2.11.1 license.
+        vendor_license = (str(relative) == "Leyline.app/Contents/Resources/Sparkle-LICENSE.txt"
+                          and hashlib.sha256(data).hexdigest() == "389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c45127cfe")
         for match in EMAIL.finditer(data):
+            if vendor_license: continue
             # Frozen geometry fixtures use axis/coordinate edge-anchor tokens.
             if re.fullmatch(rb"[hv]@[0-9]+(?:\.[0-9]+)?\.(?:hi|lo)",match.group(),re.I): continue
             domain = match.group(1).decode().lower()

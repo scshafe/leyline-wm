@@ -68,8 +68,8 @@ Do not distribute that template as a working formula.
 
 ## Signing and publication
 
-The prepared 1.2.0 universal app is ad-hoc signed and unnotarized. Source and
-Homebrew builds can remain anonymous with this local signing profile. Developer ID
+The 1.2.0 archive and local source builds use ad hoc signatures. The binary
+Cask must use the same signed and notarized disk image as Sparkle. Developer ID
 signatures expose the certificate's publisher identity. For normal direct-download
 Gatekeeper distribution, use the intended Developer ID certificate, hardened
 runtime and Apple's notarization workflow; verify the accepted result and staple
@@ -86,3 +86,76 @@ Automated regression success is separate from physical keyboard, scanout, Space
 persistence and induced-wedge recovery evidence. Report those limits honestly;
 [responsiveness budgets](contracts/event-driven-responsiveness.md) remain engineering
 requirements rather than achievements manufactured by packaging.
+
+## Developer ID builds
+
+Use Xcode → Settings → Apple Accounts → Manage Certificates to create a
+**Developer ID Application** identity for the paid team. Verify its full label
+or fingerprint with `security find-identity -v -p codesigning`. You can also
+request a certificate in the [Apple Developer portal](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/).
+
+For Apple Account authentication, set `APPLE_ID` to the account email and
+`TEAM_ID` to the ten-character ID in Membership details. Pass both flags to
+skip the API key file prompt. Enter an [app-specific password](https://support.apple.com/en-us/102654)
+only at the secure password prompt.
+
+```sh
+xcrun notarytool store-credentials Leyline --apple-id "$APPLE_ID" --team-id "$TEAM_ID"
+```
+
+If using the fully interactive command instead, press Return at the API key
+path prompt and enter the Team ID only when asked for the team.
+
+Keep passwords, signing keys and the Keychain backup outside the repository.
+
+Download [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1)
+as `Sparkle-2.11.1.tar.xz`. The packager checks its SHA-256 before extraction.
+The Keychain account `org.leyline.updates` must match the public update key in
+`packaging/release-policy.json`. Back up this signing key securely before
+publication. Changing the pinned key requires a verified update migration.
+
+For a local smoke test, use a fresh output directory. The preview has a separate
+bundle identifier, no public update feed and no service installation.
+
+```sh
+/usr/bin/python3 scripts/release/package_release.py --preview \
+  --sparkle-archive "$SDK_ARCHIVE" --output preview-output
+```
+
+Set `SDK_ARCHIVE` to the SDK archive path and `SIGNING_IDENTITY` to the
+selected fingerprint. Run from a clean checkout on the signing Mac.
+
+```sh
+set -- --repository https://github.com/scshafe/leyline-wm --arch universal \
+  --sparkle-archive "$SDK_ARCHIVE" --sign-identity "$SIGNING_IDENTITY" \
+  --notary-profile Leyline
+/usr/bin/python3 scripts/release/package_release.py "$@" --preflight
+/usr/bin/python3 scripts/release/package_release.py "$@" --output release-output
+(cd release-output && shasum -a 256 -c SHA256SUMS)
+```
+
+The packager scans source and the staged payload before adding the publisher
+signature. It signs nested code first and requires separate Apple acceptance,
+stapling, validation and Gatekeeper checks for Recovery, Leyline and the DMG.
+The public contact in the unmodified upstream license is checked by file hash.
+Inspect the mounted DMG, both installed signatures and the release report.
+Test migration from the previous release, startup after login, clean exit during
+a Sparkle replacement, relaunch, crash recovery and both privacy grants.
+
+Publish the DMG, ZIP, source archive, recipes, signed `appcast.xml` and checksums
+on the same GitHub release. The current stable release must always carry the
+signed feed because clients use the latest-release URL. Verify each downloaded
+asset before updating `Formula/leyline.rb` and `Casks/leyline-app.rb` in the
+tap. The Cask and updater must use the exact same stapled DMG. Never publish
+a preview, the local notary report or an unsigned feed.
+
+## Local performance checks
+
+```sh
+ley resident trace --args-json '{"from_sequence":0}' | /usr/bin/python3 scripts/release/trace_summary.py
+```
+
+This reports nearest-rank percentiles by source and outcome, invalid timestamps
+and dropped events. It measures controller completion. Report sample counts and
+collect separate physical input and display evidence before asserting a visible
+latency budget. An empty group provides no evidence about that interaction.

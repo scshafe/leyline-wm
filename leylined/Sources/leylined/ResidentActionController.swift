@@ -1135,6 +1135,7 @@ final class ResidentActionController: @unchecked Sendable {
         guard moved.count == 1, let drag = moved.first else { return }
         // Lock onto the moving window before moving any of its neighbors.
         dragCandidates = [drag]
+        guard drag.needsLayout else { return }
         desired = snapshot.world.at(path: "model_state") ?? .object([:])
         execute(actionID: NativeResize.action, requestID: UUID().uuidString, arguments: .object([:]),
                 receipt: event.time, drag: drag)

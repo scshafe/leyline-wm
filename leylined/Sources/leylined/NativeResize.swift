@@ -57,6 +57,10 @@ struct NativeResize: Sendable {
     var horizontal: Axis?
     var vertical: Axis?
     var released = false
+    private(set) var frameChanged = false
+    // A stationary edge still gathers pressure evidence. Only button-up
+    // needs a fresh plan when the window has not changed since the last sample.
+    var needsLayout: Bool { moved && (released || frameChanged) }
     var moved: Bool { horizontal?.moved == true || vertical?.moved == true }
 
     init?(window: JSONValue, world: JSONValue, down: ResizePointer) {
@@ -111,6 +115,7 @@ struct NativeResize: Sendable {
               (horizontal?.edge == .east || abs(right) <= 2),
               (vertical?.edge == .north || abs(dy) <= 2),
               (vertical?.edge == .south || abs(bottom) <= 2) else { return false }
+        frameChanged = frame != f
         frame = f
         released = event.phase == .up
         horizontal?.sample(size: f.w, pointer: event.point.x, time: event.time, released: released)

@@ -123,6 +123,8 @@ func runResidentPlannerCompletionScenarios(tests: inout SelfTest) {
     tests.check(!movingWindow.observe(Frame(x: 473, y: 236, w: 600, h: 200), event: moving),
         "native-resize/reject-title-bar-translation")
     tests.check(gesture.observe(smaller, event: moving), "native-resize/match-two-anchored-edges")
+    tests.check(gesture.needsLayout && gesture.observe(smaller, event: moving) && !gesture.needsLayout,
+        "native-resize/stationary-samples-do-not-replan")
     let live = ResidentPlanner.plan(actionID: NativeResize.action, state: dragState, world: dragWorld, drag: gesture)
     tests.check(live.status == .accepted && live.targets.at(path: "7") == nil
         && live.targets.at(path: "1.frame") == Frame(x: 0, y: 0, w: 473, h: 600).json
@@ -141,7 +143,7 @@ func runResidentPlannerCompletionScenarios(tests: inout SelfTest) {
         && ordinary.minimums(.object([:]), app: "fixture") == .object([:]),
         "native-resize/voluntary-stop-only-disproves-larger-floor")
     tests.check(gesture.observe(smaller, event: .init(phase: .up, point: CGPoint(x: 502, y: 237), time: 180_000_000))
-        && gesture.minimums(.object([:]), app: "fixture") == .object(["fixture": .object(["w": .int(527)])]),
+        && gesture.needsLayout && gesture.minimums(.object([:]), app: "fixture") == .object(["fixture": .object(["w": .int(527)])]),
         "native-resize/pressure-calibrates-only-stationary-axis")
     var expiredDragWorld = dragWorld.objectValue!
     expiredDragWorld["observer_epoch"] = .string("different")

@@ -1,5 +1,20 @@
 # Release notes
 
+## 1.3.0
+
+- Open Permissions and Diagnostics from the menu bar to check both grants,
+  reveal the installed copy, restart Leyline or copy a summary without titles.
+- Dragging against a stationary edge skips redundant layout passes. Releasing
+  the mouse still measures pressure and updates learned minimum sizes.
+- The Developer ID build includes Recovery and Sparkle. It verifies the signed
+  feed and update archive. Source builds continue to use manual updates.
+
+## 1.2.1
+
+- Removed the menu bar status tooltip that could linger over other windows.
+  The status remains visible in the menu and available to VoiceOver.
+- Focus changes now reuse the status icon when its state stays the same.
+
 ## 1.2.0
 
 - Drag a tiled window by an edge or corner to adjust shared dividers.

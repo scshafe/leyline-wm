@@ -48,6 +48,7 @@ final class ResidentInput: @unchecked Sendable {
     }
     private let workerActive = ResidentAtomic<Bool>(false)
     private let lifecycleGeneration = ResidentAtomic<UInt64>(0)
+    var isTapInstalled: Bool { tapInstalled.load(ordering: .acquiring) }
     private let tapInstalled = ResidentAtomic<Bool>(false)
     private let callbackStarted = ResidentAtomic<UInt64>(0)
     private let runLoopProgress = ResidentAtomic<UInt64>(0)

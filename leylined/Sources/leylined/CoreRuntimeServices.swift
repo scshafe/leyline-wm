@@ -160,7 +160,8 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 present: { [weak self] snapshot in
                     MainActor.assumeIsolated {
                         guard let self, let controls = self.controls else { return }
-                        controls.receive(revision: snapshot.revision, world: snapshot.world)
+                        controls.receive(revision: snapshot.revision, world: snapshot.world,
+                                         inputReady: self.input?.isTapInstalled ?? false)
                         server.updateResidentHealth(["controls": .object(controls.health())])
                     }
                 })

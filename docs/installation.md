@@ -8,6 +8,28 @@ A downloaded native package needs no Python, Swift compiler or Xcode tools.
 `ley doctor` and applying `ley ctl reset` require `jq`; native health queries and
 the app/Recovery/installer do not.
 
+## Developer ID disk image
+
+For releases that include a notarized DMG, open the disk image and drag
+**Leyline** to Applications. Open the installed copy. If you previously
+registered a different copy, confirm the switch when prompted. Keep one active
+installation. Settings and learned minimums remain under your home directory.
+The signed build includes **Open Leyline Recovery** in the menu. If the menu
+stops responding, use Finder’s Show Package Contents and open
+`Contents/Helpers/Leyline Recovery.app`.
+
+When a release provides the binary Homebrew Cask, unlink the source formula
+first if it already provides `ley`. Install the Cask with
+`brew install --cask scshafe/tap/leyline-app` and open Leyline in Applications.
+Check `command -v ley` for an older per-user command before using the CLI.
+
+Open **Permissions and Diagnostics** to check access, reveal the installed app,
+copy a short diagnostic report or restart management. The first transition
+from local signing to Developer ID may require new grants. Check both again
+after updating. The signed build supports **Check for Updates** and a toggle
+for automatic checks. Update checks contact GitHub. Download and installation
+require user action. Source builds retain manual updates.
+
 ## Native archive
 
 Extract the versioned archive containing `Leyline.app`, `Leyline Recovery.app`
@@ -76,7 +98,7 @@ identity may require granting permissions again.
 
 ## Homebrew and source installation
 
-The [Homebrew tap](https://github.com/scshafe/homebrew-tap) builds Leyline and Recovery,
+The source formula in the [Homebrew tap](https://github.com/scshafe/homebrew-tap) builds Leyline and Recovery,
 installs their immutable bundles in its package prefix and provides `ley`:
 
 ```sh
@@ -92,13 +114,12 @@ required. Developer checks also need Python 3.
 See [development](development.md) for isolated test profiles.
 
 Versioned source, universal app archives and checksums are available in the
-[GitHub release](https://github.com/scshafe/leyline-wm/releases/tag/v1.2.0).
+[GitHub release](https://github.com/scshafe/leyline-wm/releases/latest).
 
 ## Signing and Gatekeeper
 
-The prepared 1.2.0 universal app is **ad-hoc signed and unnotarized**. Local
-Homebrew/source builds are also ad-hoc signed. These signatures do not establish
-Developer ID signing or notarization. Do not treat an archive
+The binary Cask uses the published DMG. The 1.2.0 archive and local source
+builds use ad hoc signatures and have no notarization ticket. Do not treat an archive
 checksum as Gatekeeper approval. Normal direct distribution uses a Developer ID
 signing identity and Apple's notarization workflow. Such a signature exposes the
 certificate's publisher identity; anonymizing source cannot remove that identity

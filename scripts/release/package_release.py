@@ -7,6 +7,7 @@ neutral temporary source tree, excludes private history/state and scans artifact
 from __future__ import annotations
 import argparse, gzip, hashlib, json, os, plistlib, shutil, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
+import distribution
 from privacy_audit import FORBIDDEN_PARTS, FORBIDDEN_SUFFIXES, audit, private_tokens, github_repository_parts
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -125,10 +126,13 @@ def app_resources(source: Path, app: Path, version: str) -> Path:
     return home
 
 
-def build_application(source: Path, output: Path, architecture: str, identity: str | None, notary: str | None) -> Path:
-    env={**os.environ,'LEYLINE_CODESIGN_IDENTITY':identity or '-'}
-    if identity:env['LEYLINE_DISTRIBUTION_SIGNING']='1'
-    else:env.pop('LEYLINE_DISTRIBUTION_SIGNING',None)
+def build_application(source: Path, output: Path, architecture: str, sdk: Path | None) -> Path:
+    # Never put the publisher certificate in temporary builds. Audit the
+    # payload, including the framework and Recovery, before final signing.
+    env={**os.environ,'LEYLINE_CODESIGN_IDENTITY':'-'}
+    env.pop('LEYLINE_DISTRIBUTION_SIGNING',None)
+    env.pop('LEYLINE_SPARKLE_SDK',None)
+    if sdk:env['LEYLINE_SPARKLE_SDK']=str(sdk)
     version=(source/'VERSION').read_text().strip()
     app=app_shell(source/'packaging/Leyline.Info.plist',output/'Leyline.app',version)
     app_resources(source,app,version)
@@ -148,16 +152,6 @@ def build_application(source: Path, output: Path, architecture: str, identity: s
     for bundle,identifier in [(app,'org.leyline'),(recovery,'org.leyline.recovery')]:
         run([str(source/'bin/leyline-codesign'),str(bundle),identifier],env=env)
         run(['/usr/bin/codesign','--verify','--strict','--deep',str(bundle)])
-    if notary:
-        if not identity:raise RuntimeError('Notarization requires deliberate Developer ID signing')
-        submission=output/'notary-submission.zip'
-        run(['/usr/bin/ditto','-c','-k','--keepParent',str(app),str(submission)])
-        run(['/usr/bin/xcrun','notarytool','submit',str(submission),'--keychain-profile',notary,'--wait'])
-        run(['/usr/bin/xcrun','stapler','staple',str(app)])
-        # Recovery is independent and must have its own ticket.
-        run(['/usr/bin/ditto','-c','-k','--keepParent',str(recovery),str(submission)])
-        run(['/usr/bin/xcrun','notarytool','submit',str(submission),'--keychain-profile',notary,'--wait'])
-        run(['/usr/bin/xcrun','stapler','staple',str(recovery)])
     return app
 
 
@@ -226,13 +220,30 @@ def main() -> int:
     parser.add_argument('--sign-identity',help='Optional deliberate Developer ID publisher identity (visible in signature)')
     parser.add_argument('--notary-profile',help='Existing keychain profile; never accepts credentials on command line')
     parser.add_argument('--assemble-only',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--sparkle-archive',type=Path,help='Official pinned Sparkle SDK tar.xz for DMG builds')
+    parser.add_argument('--preview',action='store_true',help='Isolated ad hoc DMG without a live feed or service installation')
+    parser.add_argument('--preflight',action='store_true',help='Check signing, update key and notary credentials only')
     args=parser.parse_args()
+    signed=bool(args.sign_identity or args.notary_profile or args.preflight)
+    if signed and (not args.sign_identity or not args.notary_profile or args.preview
+                   or args.arch != 'universal' or args.repository != distribution.POLICY['public_repository']):
+        parser.error('Distribution requires a Developer ID identity, notary profile, universal build and release repository')
+    if bool(args.sparkle_archive) != (signed or args.preview) or ((signed or args.preview) and (args.assemble_only or args.source_only)):
+        parser.error('Supply --sparkle-archive only for a signed release or --preview disk image')
+    if args.preflight:
+        with tempfile.TemporaryDirectory() as directory:
+            sdk=Path(directory)/'sdk'
+            distribution.unpack_sdk(args.sparkle_archive,sdk)
+            distribution.preflight(args.sign_identity,args.notary_profile,sdk)
+        print(json.dumps({'preflight':True,'published':False}))
+        return 0
     version=(ROOT/'VERSION').read_text().strip()
     if not (ROOT/'LICENSE').is_file():raise RuntimeError('Choose the public license before creating release artifacts')
     if not __import__('re').fullmatch(r'\d+\.\d+\.\d+',version):raise RuntimeError('Invalid semantic version')
     output=args.output.resolve();output.mkdir(parents=True,exist_ok=True)
     deny=deny_tokens(ROOT,args.assemble_only)
     artifacts=[]
+    receipts={}
     if args.assemble_only:
         assemble_existing(ROOT,output)
         findings=audit(output,deny)
@@ -248,15 +259,42 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix='leyline-release-',dir='/tmp') as directory:
             neutral=Path(directory)/'source';shutil.copytree(source,neutral)
             work=Path(directory)/'products';work.mkdir()
-            build_application(neutral,work,args.arch,args.sign_identity,args.notary_profile)
+            sdk=None
+            identity=None
+            if args.sparkle_archive:
+                sdk=Path(directory)/'sdk'
+                distribution.unpack_sdk(args.sparkle_archive,sdk)
+                if signed:identity=distribution.preflight(args.sign_identity,args.notary_profile,sdk)
+            build_application(neutral,work,args.arch,sdk)
             payload=Path(directory)/f'leyline-{version}' ;payload.mkdir()
             for name in ['Leyline.app','Leyline Recovery.app']:shutil.copytree(work/name,payload/name,symlinks=True)
             shutil.copy2(source/'install.sh',payload/'install.sh');shutil.copy2(source/'LICENSE',payload/'LICENSE')
-            findings=audit(payload,deny)
+            app=payload/'Leyline.app'
+            recovery=payload/'Leyline Recovery.app'
+            if sdk:
+                framework=distribution.configure(app,recovery,sdk,args.repository,args.preview)
+            findings=audit(payload,deny,project_policy=source)
             if findings:raise RuntimeError('Application privacy audit failed: '+json.dumps(findings))
+            if sdk:
+                distribution.sign_bundles(app,recovery,framework,identity)
+                if run([str(app/'Contents/MacOS/leylined'),'version']) != f'leylined {version}':
+                    raise RuntimeError('Wrong resident version')
+                if signed:
+                    for bundle in (recovery,app):
+                        receipts[bundle.name]=distribution.notarize(bundle,args.notary_profile)
+                suffix='-preview' if args.preview else ''
+                dmg=output/f'leyline-{version}-macos-{args.arch}{suffix}.dmg'
+                distribution.image(app,dmg,identity)
+                artifacts.append(dmg)
+                if signed:
+                    receipts[dmg.name]=distribution.notarize(dmg,args.notary_profile)
+                    artifacts.append(distribution.appcast(sdk,dmg,version,args.repository))
+                    artifacts.append(distribution.cask(dmg,version,args.repository))
             application_archive=output/f'leyline-{version}-macos-{args.arch}.zip'
-            run(['/usr/bin/ditto','-c','-k','--keepParent','--norsrc','--noextattr',str(payload),str(application_archive)])
-            artifacts.append(application_archive)
+            if not args.preview:
+                flags=[] if signed else ['--norsrc','--noextattr']
+                run(['/usr/bin/ditto','-c','-k','--keepParent',*flags,str(payload),str(application_archive)])
+                artifacts.append(application_archive)
     if args.repository:
         artifacts.append(install_recipe(args.repository,version,archive,output))
     else:
@@ -269,7 +307,7 @@ def main() -> int:
     checksums=''.join(f'{digest(path)}  {path.name}\n' for path in artifacts)
     (output/'SHA256SUMS').write_text(checksums)
     report={'homebrew_repository_required':not bool(args.repository),'version':version,'artifacts':[p.name for p in artifacts],'public_source':source.name,'anonymous_history':args.anonymous_history,
-            'notarized':bool(args.notary_profile),'publisher_identity_in_signature':bool(args.sign_identity),
+            'preview':args.preview,'notarized':len(receipts)==3,'notary_submissions':receipts,'publisher_identity_in_signature':bool(args.sign_identity),
             'privacy_clean':True,'license':(ROOT/'LICENSE').read_text().splitlines()[0],'published':False}
     (output/'release-report.json').write_text(json.dumps(report,indent=2,sort_keys=True)+'\n')
     print(json.dumps({'data':report,'error':None,'meta':{'publish_attempted':False}},sort_keys=True));return 0
