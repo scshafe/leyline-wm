@@ -69,10 +69,11 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
     /// @canonical window_set_aside -- windows a layout pass gave up on, by window ID.
     /// Such a window is observed like any other and is not eligible, so every reader
     /// of the row leaves it where it stands. The entry ends with the window, with its
-    /// application, or with an operator start; a failed read does not end it.
+    /// application, a post-cooldown activation or an operator start.
     private struct SetAside: Sendable {
         let pid: pid_t
         let reason: String
+        let since: UInt64
     }
     private var setAside: [Int64: SetAside] = [:]
     static let setAsideCapacity = 64
@@ -347,10 +348,26 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         setAside = setAside.filter { cachedWindows[$0.key] != nil }
         guard setAside.count < Self.setAsideCapacity else { return false }
         markAuditActivity()
-        setAside[windowId] = SetAside(pid: pid, reason: reason)
+        setAside[windowId] = SetAside(pid: pid, reason: reason, since: DispatchTime.now().uptimeNanoseconds)
         row["eligible"] = .bool(false); row["managed"] = .bool(false); row["set_aside"] = .string(reason)
         cachedWindows[windowId] = row
         if focusId == windowId { focusId = nil }
+        return true
+    }
+
+    /// Only retry on deliberate activation after a cooldown. The caller
+    /// must follow with a fresh full read, never reuse a prior frame target.
+    @discardableResult
+    func retryActivated(pid: pid_t, now: UInt64) -> Bool {
+        let ids = setAside.compactMap { id, record -> Int64? in
+            guard record.pid == pid, now >= record.since, now - record.since >= 30_000_000_000,
+                  cachedWindows[id]?["pid"] == .int(Int64(pid)),
+                  cachedWindows[id]?["set_aside"] == .string(record.reason) else { return nil }
+            return id
+        }
+        guard !ids.isEmpty else { return false }
+        markAuditActivity()
+        for id in ids { setAside.removeValue(forKey: id) }
         return true
     }
 

@@ -19,6 +19,7 @@ enum ResidentLayout {
     static func sockets(root: String) -> String { runtime(root: root) + "/sockets" }
     static func state(root: String) -> String { root + "/state/leylined" }
     static func settings(config: String) -> String { config + "/leylined-settings.json" }
+    static func preferences(config: String) -> String { config + "/preferences.json" }
     static func borders(config: String) -> String { config + "/borders.json" }
     static func socket(runtime: String) -> String { runtime + "/sockets/leylined.sock" }
     static func journal(root: String) -> String { state(root: root) + "/journal.jsonl" }

@@ -74,6 +74,25 @@ private func runResidentInputChecks(home: String, test: inout SelfTest) {
     }, onModeChanged: { mode, generation, _ in recorder.mode(mode, generation) ; return true }) else {
         test.check(false, "resident/input-shipped-manifest-load"); return
     }
+    let decode = input.routing.configuration.decode
+    var prefs = InputPreferences()
+    for flags in [KeyDecode.Flags(), InputPreferences.modifiers[0], [.ctrl,.alt], [.cmd], [.shift,.alt]] {
+        for code in 0...100 where InputPreferences.chord(prefs.packed, decode: decode, code: code, flags: flags)
+            != decode.chord(keyCode: code, flags: flags) && input.routing.route(for: decode.chord(keyCode: code, flags: flags) ?? "") != nil {
+            test.check(false, "preferences/default-route-unchanged")
+        }
+    }
+    prefs.keys[0] = "q"; prefs.modifier = 1; prefs.keys[10] = "z"
+    let word = prefs.packed
+    test.check(InputPreferences(prefs.fields) == prefs &&
+        InputPreferences.chord(word, decode: decode, code: 12, flags: [.ctrl,.alt,.shift]) == "cmd + ctrl + alt + shift - h"
+        && InputPreferences.chord(word, decode: decode, code: 4, flags: InputPreferences.modifiers[0]) == nil
+        && InputPreferences.chord(word, decode: decode, code: 4, flags: []) == "h"
+        && InputPreferences.chord(word, decode: decode, code: 6, flags: [.ctrl,.alt]) == "ctrl + alt - r",
+        "preferences/remap-global-modal-and-restart")
+    prefs.keys[1] = "q"
+    test.check(!prefs.valid && InputPreferences(prefs.fields) == nil && InputPreferences(["tile": .int(0)]) == nil,
+        "preferences/reject-collisions-and-invalid-flags")
     test.check(input.health()["tap_installed"]?.boolValue == false, "resident/self-test-does-not-install-tap")
     // `ley doctor` reads its input facts from the CLI status fixture; every fact
     // it names must be one the real input health publishes.
@@ -641,6 +660,23 @@ private func runResidentSettingsChecks(test: inout SelfTest) {
     do { try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true) }
     catch { test.check(false, "resident/settings-test-directory-create"); return }
     defer { try? FileManager.default.removeItem(atPath: directory) }
+    let prefsPath = ResidentLayout.preferences(config: directory)
+    do {
+        let saved: JSONObject = ["future": .bool(true)]
+        try PreferenceFile.save(saved, over: [:], at: prefsPath)
+        let stale: Void? = try? PreferenceFile.save([:], over: [:], at: prefsPath)
+        test.check(stale == nil && PreferenceFile.read(prefsPath) == saved, "preferences/concurrent-edit-protected")
+    } catch { test.check(false, "preferences/atomic-write") }
+    var timing = InteractionLatency()
+    for i in 1...129 { timing.record(origin: "input", receipt: 1, end: 1 + UInt64(i) * 1_000_000) }
+    test.check(timing.summary.at(path: "input.count") == .int(128)
+        && timing.summary.at(path: "input.p95")?.numberValue == 123, "trace/bounded-interaction-percentiles")
+    let trace = ResidentPerformanceTrace()
+    for _ in 0..<(ResidentPerformanceTrace.capacity + 3) { trace.record("fixture") }
+    let page = trace.snapshot(from: 0, limit: 2)
+    test.check(page.at(path: "oldest_sequence") == .int(4)
+        && page.at(path: "events")?.arrayValue?.last?.at(path: "sequence") == .int(5)
+        && trace.snapshot(from: .max).at(path: "events") == .array([]), "trace/ring-wrap-retains-chronological-pages")
     let events = SettingsEvents(path: path) { recorder.record($0) }
     events.start()
     defer { events.stop() }

@@ -106,6 +106,11 @@ class Distribution(unittest.TestCase):
         self.assertEqual(result['dropped_events'], 2)
         self.assertNotIn('private', json.dumps(result))
 
+    def test_tap_origin_is_counted_as_keyboard(self):
+        from trace_summary import summarize
+        event = dict(kind='completion', origin='input', source_receipt_uptime_ns=1, uptime_ns=2, status='accepted')
+        self.assertEqual(summarize({'events':[event]})['groups'][0]['origin'], 'keyboard')
+
     def test_trace_uses_terminal_status_when_ok_is_missing(self):
         from trace_summary import summarize
         events = [dict(kind='completion', source_receipt_uptime_ns=1, uptime_ns=2, status=status, ok=ok)

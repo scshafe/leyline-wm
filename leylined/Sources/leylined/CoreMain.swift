@@ -374,6 +374,27 @@ func runCore(_ args: [String]) -> Int32 {
     // genuine off-lane baseline below supplies the readiness continuation.
     services.start()
 
+    // Dock and Spaces can publish intermediate work areas. One follow-up
+    // sweep per burst reads current frames without detaching a healthy observer.
+    let settling = ResidentAtomic<UInt64>(0)
+    let settleDesktop: @Sendable () -> Void = {
+        let ticket = settling.wrappingAdd(1, ordering: .acquiringAndReleasing) &+ 1
+        let session = sessionGeneration.load(ordering: .acquiring)
+        let current: @Sendable () -> Bool = {
+            ticket == settling.load(ordering: .acquiring) && session == sessionGeneration.load(ordering: .acquiring)
+                && sessionAvailable() && services.sessionMayResume()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(650)) {
+            guard current(), coreReadSessionAvailability() else { return }
+            let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
+            let frames = coreUsableDisplayFrames()
+            observe {
+                guard current(), observationTrusted() else { return }
+                snapshots.setUsableDisplayFrames(frames)
+                feed.unsettledRecovery(frontmost: app)
+            }
+        }
+    }
     let notificationCenter = NSWorkspace.shared.notificationCenter
     let sessionBecameUnavailable: @Sendable () -> Void = {
         sessionActive.store(false, ordering: .releasing)
@@ -389,6 +410,7 @@ func runCore(_ args: [String]) -> Int32 {
         sessionGeneration.wrappingAdd(1, ordering: .acquiringAndReleasing)
         sessionActive.store(true, ordering: .releasing)
         guard services.sessionMayResume() else { return }
+        settleDesktop()
         var unlocked: JSONObject = ["event": .string("session_unlocked")]
         let prior = server.worldState
         if prior.at(path: "resident_unavailable_reason") == .string("session_locked")
@@ -436,6 +458,7 @@ func runCore(_ args: [String]) -> Int32 {
         object: nil, queue: .main
     ) { _ in
         let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
+        settleDesktop()
         observe { feed.spaceChanged(frontmost: app) }
     }
     let activateToken = notificationCenter.addObserver(
@@ -446,7 +469,12 @@ func runCore(_ args: [String]) -> Int32 {
             as? NSRunningApplication
         let resolved = running ?? NSWorkspace.shared.frontmostApplication
         let app = projectionApplication(resolved)
-        observe { feed.applicationActivated(app) }
+        observe {
+            if let app, observationTrusted(), snapshots.retryActivated(pid: app.pid, now: DispatchTime.now().uptimeNanoseconds) {
+                feed.unsettledRecovery(frontmost: app)
+            }
+            feed.applicationActivated(app)
+        }
     }
     let terminateToken = notificationCenter.addObserver(
         forName: NSWorkspace.didTerminateApplicationNotification,
@@ -473,6 +501,7 @@ func runCore(_ args: [String]) -> Int32 {
     let wakeToken = notificationCenter.addObserver(
         forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
     ) { _ in
+        settleDesktop()
         // Displays can re-attach across sleep without a screen-parameters
         // notification this process receives; wake reads their frames again.
         let frames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
@@ -485,6 +514,7 @@ func runCore(_ args: [String]) -> Int32 {
     let screensWakeToken = notificationCenter.addObserver(
         forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
     ) { _ in
+        settleDesktop()
         let frames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
         let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
         observe {
@@ -495,6 +525,7 @@ func runCore(_ args: [String]) -> Int32 {
     let screenToken = NotificationCenter.default.addObserver(
         forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
     ) { _ in
+        settleDesktop()
         let frames = MainActor.assumeIsolated { coreUsableDisplayFrames() }
         let app = projectionApplication(NSWorkspace.shared.frontmostApplication)
         observe {

@@ -30,6 +30,10 @@ def app_shell(template: Path, app: Path, version: str) -> Path:
     """The bundle's MacOS directory plus its Info.plist stamped with the release version."""
     (app/'Contents/MacOS').mkdir(parents=True,exist_ok=True)
     plist=plistlib.loads(template.read_bytes())
+    if icon := plist.get('CFBundleIconFile'):
+        resources=app/'Contents/Resources'
+        resources.mkdir(exist_ok=True)
+        shutil.copyfile(template.parent.parent/'packaging'/icon, resources/icon)
     plist['CFBundleShortVersionString']=plist['CFBundleVersion']=version
     (app/'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
     return app

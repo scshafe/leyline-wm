@@ -890,6 +890,13 @@ private func runTargetedSetAsideScenarios(rows: [JSONValue], test: inout SelfTes
     test.check(afterRetryRead && row(id)?.at(path: "eligible") == .bool(false) && row(other)?.at(path: "eligible") == .bool(true)
         && complete() && scenario.snapshots.setAsideWindowIds == [id],
         "window-set-aside/a-full-fresh-read-keeps-the-window-set-aside")
+    test.check(!scenario.snapshots.retryActivated(pid: pid + 1, now: .max)
+        && !scenario.snapshots.retryActivated(pid: pid, now: DispatchTime.now().uptimeNanoseconds)
+        && scenario.snapshots.retryActivated(pid: pid, now: .max)
+        && !resolves(id), "window-set-aside/activation-cooldown-owner-and-fresh-read-required")
+    scenario.recover()
+    test.check(resolves(id) && scenario.snapshots.setWindowAside(windowId: id, pid: pid, reason: reason),
+        "window-set-aside/reactivated-owner-eligible-after-read")
     scenario.snapshots.clearSetAside()
     scenario.recover()
     test.check(row(id)?.at(path: "eligible") == .bool(true) && row(id)?.at(path: "set_aside") == nil

@@ -75,6 +75,7 @@ struct ResidentControlsState: Sendable {
     mutating func receive(revision: UInt64, world: JSONValue) {
         guard revision >= self.revision, let object = world.objectValue else { return }
         self.revision = revision
+        let previous = liveWorld
         liveWorld = world
         let context = ResidentSpaceTarget.focusedContext(in: world)?.objectValue
         currentTarget = ResidentSpaceTarget.focused(in: world)
@@ -84,7 +85,12 @@ struct ResidentControlsState: Sendable {
         } else { managementEnabled = nil }
         globallyRunning = object["resident_running"]?.boolValue ?? globallyRunning
         desiredRunning = object["desired_running"]?.boolValue
-        observedWindows = Self.windowEntries(world: world)
+        if world.at(path: "windows") != previous.at(path: "windows")
+            || world.at(path: "model_state.arrangement") != previous.at(path: "model_state.arrangement")
+            || world.at(path: "space_activation") != previous.at(path: "space_activation")
+            || world.at(path: "observer_epoch") != previous.at(path: "observer_epoch") {
+            observedWindows = Self.windowEntries(world: world)
+        }
         let windows = world.at(path: "windows")?.arrayValue ?? []
         let refused = windows.filter { row in
             row.at(path: "set_aside")?.stringValue != nil && row.at(path: "destroyed")?.boolValue != true
@@ -139,6 +145,40 @@ struct ResidentControlsState: Sendable {
             return "Window information unavailable"
         }
         return "Action unavailable"
+    }
+
+    /// Local UI only. The clipboard report never includes application labels.
+    var tilingAdvice: String {
+        if desiredRunning == false { return "Choose Start Leyline to resume tiling." }
+        if managementEnabled == false { return "Turn on management for this Space in the Leyline menu." }
+        if !setAsideWindows.isEmpty {
+            return "Some windows could not be placed. Activate the app after 30 seconds to retry placement. Restart Leyline to retry unreadable windows."
+        }
+        if let reason = unavailableReason?.lowercased() {
+            if reason.contains("minimum") || reason.contains("constraint") {
+                return "The windows need more room. Move a window to another Space or drag to its smallest size to check a learned limit."
+            }
+            if reason.contains("geometry") || reason.contains("config") {
+                return "Check the border radius in Settings → Appearance and apply a valid value."
+            }
+            if reason.contains("space") || reason.contains("display") {
+                return "Return to a desktop and focus a window after the display transition."
+            }
+            if Self.humanReason(reason).contains("permission") { return "Check both permissions below, then restart Leyline." }
+            if reason.contains("journal") || reason.contains("persistence") { return "Open Leyline Recovery to inspect saved state." }
+        }
+        var details: [String] = []
+        for row in liveWorld.at(path: "windows")?.arrayValue ?? [] {
+            guard let target = currentTarget, row.at(path: "space_key") == .string(target.spaceKey),
+                  row.at(path: "destroyed") != .bool(true) else { continue }
+            let app = String((row.at(path: "app")?.stringValue ?? "Window").prefix(36))
+            if row.at(path: "minimized") == .bool(true) { details.append(app + " is minimized. Restore it from the Dock.") }
+            else if row.at(path: "resizable") == .bool(false) { details.append(app + " reports a fixed window size.") }
+            else if row.at(path: "eligible") == .bool(false) { details.append(app + " is outside the tiling rules. Try a standard document window.") }
+            if details.count == 3 { break }
+        }
+        if details.isEmpty { return unavailableReason == nil ? "No tiling issues detected on this Space." : "Focus a standard window and try again. Restart Leyline if the problem continues." }
+        return details.joined(separator: "\n")
     }
 
     /// The menu row for windows left untiled; nil when every window took its frame.

@@ -145,6 +145,20 @@ func runResidentPlannerCompletionScenarios(tests: inout SelfTest) {
     tests.check(gesture.observe(smaller, event: .init(phase: .up, point: CGPoint(x: 502, y: 237), time: 180_000_000))
         && gesture.needsLayout && gesture.minimums(.object([:]), app: "fixture") == .object(["fixture": .object(["w": .int(527)])]),
         "native-resize/pressure-calibrates-only-stationary-axis")
+    var retreating = ordinary
+    let retreat = retreating.observe(smaller, event: .init(phase: .drag, point: CGPoint(x: 513, y: 236), time: 190_000_000))
+    tests.check(retreat && retreating.observe(smaller, event: .init(phase: .up, point: CGPoint(x: 502, y: 236), time: 220_000_000))
+        && retreating.horizontal?.confirmed == false, "native-resize/backing-away-revokes-pressure")
+    tests.check(ordinary.observe(smaller, event: .init(phase: .up, point: CGPoint(x: 510, y: 236), time: 200_000_000, learn: false))
+        && ordinary.horizontal?.confirmed == false, "native-resize/tiling-without-calibration")
+    let admission = ResizeAdmission()
+    tests.check(admission.admit(.down) && admission.admit(.drag) && admission.admit(.drag)
+        && !admission.admit(.drag) && admission.admit(.up) && !admission.admit(.drag)
+        && admission.admit(.down) && admission.admit(.cancel) && admission.admit(.down)
+        && admission.admit(.up) && !admission.admit(.down) && !admission.admit(.up),
+        "native-resize/bounded-backpressure-always-admits-terminal-event")
+    admission.finished(.up)
+    tests.check(admission.admit(.down), "native-resize/completion-restores-admission")
     var expiredDragWorld = dragWorld.objectValue!
     expiredDragWorld["observer_epoch"] = .string("different")
     tests.check(ResidentPlanner.plan(actionID: NativeResize.action, state: dragState, world: .object(expiredDragWorld),

@@ -17,7 +17,8 @@ done
 case "$recovery_arch" in arm64|x86_64) ;; *) exit 64 ;; esac
 [[ "$recovery_app" == *.app ]] || exit 64
 "$recovery_root/bin/leyline-grant-free-check" "$recovery_root/bin/leyline-recovery.swift"
-mkdir -p "$recovery_app/Contents/MacOS"
+mkdir -p "$recovery_app/Contents/MacOS" "$recovery_app/Contents/Resources"
+cp "$recovery_root/packaging/Recovery.icns" "$recovery_app/Contents/Resources/Recovery.icns"
 cp "$recovery_root/bin/leyline-recovery.Info.plist" "$recovery_app/Contents/Info.plist"
 recovery_version="$(tr -d '[:space:]' < "$recovery_root/VERSION")"
 for recovery_key in CFBundleShortVersionString CFBundleVersion; do

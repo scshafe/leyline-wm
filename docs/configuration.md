@@ -7,10 +7,40 @@ resources stay in the installed package.
 
 | Path relative to the user-data root | Purpose |
 |---|---|
+| `config/preferences.json` | Shortcut and native drag preferences, created on first Apply |
 | `config/borders.json` | Border corner radius and role colors |
 | `config/leylined-settings.json` | Global desired ON/OFF and per-Space choices |
 | `state/leylined/journal.jsonl` | Authoritative layout checkpoints and effect evidence |
 | `runtime/` | Local socket and resident logs |
+
+## Settings
+
+Open **Settings…** from the menu bar. **Apply** saves one tab and updates
+the resident while it runs. **Revert** reloads that tab from disk. **Defaults**
+stages the original choices for review. If the file has changed elsewhere,
+revert before saving. Closing the window discards unapplied changes.
+
+**Shortcuts & Behavior** maps physical US letter keys to the shipped actions.
+Choose a shared modifier combination and one letter per action. Restart always
+uses Control and Option. The unmodified keys in Move and Resize stay the same.
+Disabling edge tiling stops Leyline from following native drags. Turning off
+learning alone keeps tiling and stops drag pressure from setting a new minimum.
+A smaller real window can still disprove an old minimum. macOS constraints
+still apply and verified placement results can update the saved minimums.
+
+The defaults in `config/preferences.json` are
+
+```json
+{"keys":["h","j","k","l","a","m","r","s","d","c","r"],"modifier":0,"tile":true,"learn":true}
+```
+
+Letters follow the order left, down, up, right, toggle Space, move, resize,
+swap, drop, rotate and restart. Modifier values 0 through 3 select ⌃⌥⇧⌘, ⌃⌥⇧,
+⌃⌥⌘ and ⌃⇧⌘. Invalid input keeps the last valid configuration or the defaults
+at startup. Correct the file and choose Revert. Global and per-Space management
+choices remain separate.
+
+**Appearance** offers a focus preview, the corner radius and five color wells.
 
 ## Border width and spacing
 

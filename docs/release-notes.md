@@ -1,5 +1,20 @@
 # Release notes
 
+## 1.4.0
+
+- Customize shortcut letters, modifiers, native dragging, pressure learning,
+  border colors and corner radius in **Settings…**. Existing defaults carry over.
+- Dragging samples motion up to 60 times a second. Leyline reserves space for
+  button-up, coalesces pending movement and discards pressure after a reversal.
+- Open **Permissions and Diagnostics…** for tiling guidance. Resetting saved
+  layouts now asks for confirmation. Closed menus skip window selection checks.
+- After wake, display or Space changes, Leyline checks the settled desktop.
+  Activation can retry a window that refused placement after a 30-second cooldown.
+- The resident records recent successful keyboard and pointer actions in
+  `receipt_to_completion_ms`. These timings end at controller completion and
+  exclude the time for pixels to appear. Trace storage now uses a circular buffer.
+- Leyline and Recovery have distinct app icons.
+
 ## 1.3.0
 
 - Open Permissions and Diagnostics from the menu bar to check both grants,

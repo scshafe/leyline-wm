@@ -105,6 +105,13 @@ class Packaging(unittest.TestCase):
         plist=plistlib.loads((app/'Contents/Info.plist').read_bytes())
         self.assertEqual((plist['CFBundleIdentifier'],plist['CFBundleShortVersionString'],plist['CFBundleVersion']),('org.leyline','1.0.0','1.0.0'))
         app_shell(template,app,'1.0.1');self.assertEqual(plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleVersion'],'1.0.1')
+    def test_both_bundle_icons_are_embedded(self):
+        for template, name in [('packaging/Leyline.Info.plist','Leyline'), ('bin/leyline-recovery.Info.plist','Recovery')]:
+            app = app_shell(ROOT/template, self.root/(name+'.app'), '1.4.0')
+            icon = plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIconFile']
+            self.assertEqual(icon, name+'.icns')
+            self.assertEqual((app/'Contents/Resources'/icon).read_bytes()[:4], b'icns')
+
     def test_app_resources_layout_is_where_ley_finds_the_package_installer(self):
         # The real bin/ley and lib ride along; from the bundled home, `ley install` must climb to install.sh beside the apps.
         for name in ['lib/cli_output.sh','bin/ley']:

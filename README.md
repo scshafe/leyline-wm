@@ -4,6 +4,7 @@ Leyline is a native macOS tiling window manager. One resident manages window
 layout, keyboard shortcuts, borders, move previews and menu controls. An independent
 Recovery app remains available when the resident is unresponsive.
 
+- Native Settings for shortcuts, edge drags, minimum learning, colors and corner radius.
 - Automatic tiling with directional focus, shared-boundary resize and previewed moves.
 - Independent ON/OFF state for each desktop Space, toggled with **Hyper + A**.
 - Fixed **1-point** borders with configurable colors, one shared gap between
@@ -42,7 +43,7 @@ installation method to avoid conflicts between copies of the CLI. See
 
 ## Use
 
-| Shortcut | Action |
+| Default shortcut | Action |
 |---|---|
 | Hyper + A | Toggle the focused Space, including turning an OFF Space back ON |
 | Hyper + H / J / K / L | Focus left / down / up / right |

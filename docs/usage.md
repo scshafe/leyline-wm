@@ -19,7 +19,9 @@ with your preferred keyboard remapper, the shortcuts below become Caps Lock + ke
 Leyline does not remap Caps Lock itself. Keyboard decoding follows physical US key
 positions; see [configuration](configuration.md) for the checked-in keymap.
 
-| Shortcut | Action |
+Choose **Settings…** in the Leyline menu to customize the modified shortcuts or turn off edge tiling. Select **Apply** to save the current tab.
+
+| Default shortcut | Action |
 |---|---|
 | Hyper + A | Toggle management for the focused Space |
 | Hyper + H / J / K / L | Focus left / down / up / right |

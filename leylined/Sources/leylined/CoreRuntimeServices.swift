@@ -52,6 +52,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
     private var controlsMailbox: CorePresentationMailbox!
     private var faultNoticeMailbox: ResidentInputFaultMailbox?
     private var settings: SettingsEvents?
+    private var preferenceEvents: SettingsEvents?
     private var geometryEvents: SettingsEvents?
     private var heartbeat: DispatchSourceTimer?
     private let lifecycleGeneration = ResidentAtomic<UInt64>(0)
@@ -140,6 +141,12 @@ final class CoreRuntimeServices: @unchecked Sendable {
             })
         guard environment.installDesktopServices else { return }
         do {
+            preferenceEvents = SettingsEvents(path: ResidentLayout.preferences(config: ResidentPaths.config()),
+                readSnapshot: InputPreferences.snapshot, onSnapshot: { [weak input, server] snapshot in
+                    let preferences = snapshot.configuration?.objectValue.flatMap { InputPreferences($0) }
+                    if let preferences { input?.preferences.store(preferences.packed, ordering: .releasing) }
+                    server.updateResidentHealth(["preferences_valid": .bool(preferences != nil)])
+                })
             let path = ResidentLayout.borders(config: ResidentPaths.config())
             geometryEvents = SettingsEvents(path: path, readSnapshot: Self.readGeometry,
                 onSnapshot: { [weak self] snapshot in self?.geometryChanged(snapshot) })
@@ -298,6 +305,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
     func start() {
         let startup = input == nil ? nil : startupSeedGate.arm(generation: lifecycleGeneration.load(ordering: .acquiring),
             observationEpoch: server.observationEpoch)
+        preferenceEvents?.start()
         geometryEvents?.start()
         settings?.start()
         if let input {
@@ -643,8 +651,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
 
     /// A run of layout passes gave up on one window. The observation stops treating
     /// it as eligible and publishes that, and the ordinary layout pass then tiles the
-    /// rest without it. The window stays where it is until it closes, its application
-    /// quits or the operator starts Leyline again.
+    /// rest without it. A later app activation after cooldown can retry placement.
     private func setWindowAside(_ fault: ResidentWindowFaults.Fault) {
         let epoch = server.observationEpoch
         observationQueue.async { [self] in
@@ -828,6 +835,7 @@ final class CoreRuntimeServices: @unchecked Sendable {
         shutdown.store(true, ordering: .releasing)
         unsettledRetry.update(cause: nil, externalEvent: false)
         heartbeat?.cancel(); heartbeat = nil
+        preferenceEvents?.stop()
         geometryEvents?.stop()
         settings?.stop()
         controlDeadlineLock.lock(); controlDeadlineTimer?.cancel(); controlDeadlineTimer = nil

@@ -214,6 +214,7 @@ final class ResidentActionController: @unchecked Sendable {
     private var geometryAvailable = true
     private var effector: ResidentEffector!
     /// Per-window blame across failed layout passes; guarded by `lock`.
+    private var latency = InteractionLatency()
     private var windowFaults: ResidentWindowFaults
     private var setterFailures: [String: [String: String]] = [:] // protected by lock, pending requests only
     private var windowFaultHandler: (@Sendable (ResidentWindowFaults.Fault) -> Void)?
@@ -400,7 +401,7 @@ final class ResidentActionController: @unchecked Sendable {
         let worldEvent = snapshot.world.worldEvent
         if WorldEvent.hardInvalidating.contains(worldEvent) || !snapshot.world.managementEnabled {
             dragCandidates.removeAll()
-            pendingRelease = nil
+            pendingPointer = nil
         }
         let needsReconcile = available
             && snapshot.world.managementEnabled
@@ -1067,10 +1068,12 @@ final class ResidentActionController: @unchecked Sendable {
         // A layout pass that is scheduled, planning or not yet answered, or a world
         // not yet processed: a fresh read now would invalidate it.
         let reconciling = reconcileScheduled || !reconciliationBatches.isEmpty || !pendingSnapshots.isEmpty
+        let timing = latency
         let strikes = windowFaults.snapshot
         lock.unlock()
         var value = effector.snapshot().objectValue!
         value["reconciliation_pending"] = .bool(reconciling)
+        value["receipt_to_completion_ms"] = timing.summary
         value["window_fault_strikes"] = strikes
         value["controller_nonterminal_request_ids"] = .array(queued.map(JSONValue.string))
         value["minimum_learning_status"] = .string(minimumStatus)
@@ -1083,18 +1086,18 @@ final class ResidentActionController: @unchecked Sendable {
 
     // The tap only enqueues bounded work. All gesture and layout state lives on
     // the same serial lane as keyboard planning, never on the tap thread.
-    private let pointerSlots = DispatchSemaphore(value: 8)
+    private let pointerSlots = ResizeAdmission()
     private var dragCandidates: [NativeResize] = []
-    private var pendingRelease: ResizePointer?
+    private var pendingPointer: ResizePointer?
     private var sawDrag = false
 
     func pointerSample(_ event: ResizePointer) {
-        guard pointerSlots.wait(timeout: .now()) == .success else { return }
+        guard pointerSlots.admit(event.phase) else { return }
         queue.async { [self] in
-            defer { pointerSlots.signal() }
+            defer { pointerSlots.finished(event.phase) }
             switch event.phase {
             case .down, .cancel:
-                pendingRelease = nil
+                pendingPointer = nil
                 dragCandidates.removeAll()
                 sawDrag = false
                 guard event.phase == .down, commandLaneIdle else { return }
@@ -1119,9 +1122,10 @@ final class ResidentActionController: @unchecked Sendable {
         guard commandLaneIdle else {
             // Coalesce intermediate motion but retain button-up for the
             // effector completion that frees the command lane.
-            if event.phase == .up { pendingRelease = event }
+            if pendingPointer?.phase != .up { pendingPointer = event }
             return
         }
+        pendingPointer = nil
         let snapshot = server.committedSnapshot
         guard snapshot.world.managementEnabled else { dragCandidates.removeAll(); return }
         dragCandidates = dragCandidates.compactMap { candidate in
@@ -1547,9 +1551,9 @@ final class ResidentActionController: @unchecked Sendable {
                     receipt: command.receipt, expectedRevision: command.expectedRevision)
         }
         drainMinimums()
-        if let release = pendingRelease, commandLaneIdle {
-            pendingRelease = nil
-            sampleResize(release)
+        if let sample = pendingPointer, commandLaneIdle {
+            pendingPointer = nil
+            sampleResize(sample)
         }
         drainConfirmedFocus()
     }
@@ -1573,6 +1577,9 @@ final class ResidentActionController: @unchecked Sendable {
     private func storeResult(_ id: String, value: JSONValue, status: WmStatus) {
         lock.lock()
         let source = commandSources.removeValue(forKey: id)
+        if let source, status.isOK {
+            latency.record(origin: source.origin, receipt: source.receipt, end: DispatchTime.now().uptimeNanoseconds)
+        }
         let metadata = source?.metadata ?? [:]
         let effect = activeEffectRequests[id]
         let completedSnapshot = latest

@@ -13,6 +13,8 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
     private let access = NSTextField(labelWithString: "")
     private let input = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
+    private var latestState = ResidentControlsState()
+    private let advice = NSTextField(wrappingLabelWithString: "")
     private var presented = false
     private var reason: String?
     private var lastStatus = "Starting"
@@ -34,7 +36,9 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Support"))
         add("Permissions and Diagnostics…", #selector(show))
+        menu.items.last?.image = NSImage(systemSymbolName: "stethoscope", accessibilityDescription: nil)
         #if LEYLINE_UPDATER
         if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {
             updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
@@ -75,7 +79,7 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
     }
 
     func receive(state: ResidentControlsState, inputReady: Bool) {
-        let changed = reason != state.unavailableReason || lastStatus != state.status || tapReady != inputReady
+        latestState = state
         lastRevision = state.revision
         reason = state.unavailableReason
         lastStatus = state.status
@@ -84,7 +88,7 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
            !UserDefaults.standard.bool(forKey: "LeylineSetupPresented") {
             UserDefaults.standard.set(true, forKey: "LeylineSetupPresented")
             show()
-        } else if changed, panel?.isVisible == true { refresh() }
+        } else if panel?.isVisible == true { refresh() }
     }
 
     @objc private func show() {
@@ -98,6 +102,7 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) { refresh() }
 
     @objc private func refresh() {
+        advice.stringValue = latestState.tilingAdvice
         let trusted = AXIsProcessTrusted()
         access.stringValue = trusted ? "Allowed" : "Needs access"
         access.textColor = trusted ? .systemGreen : .labelColor
@@ -142,9 +147,16 @@ final class ResidentSetup: NSObject, NSWindowDelegate {
             stack.addArrangedSubview(field)
             field.widthAnchor.constraint(equalToConstant: 460).isActive = true
         }
-        text("Set up window management", bold: true)
+        text("Window management", bold: true)
         status.preferredMaxLayoutWidth = 460
         stack.addArrangedSubview(status)
+        advice.preferredMaxLayoutWidth = 460
+        advice.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(advice)
+        advice.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        advice.heightAnchor.constraint(equalToConstant: 96).isActive = true
+        advice.maximumNumberOfLines = 6
+        text("Permissions", bold: true)
         for (tag, title, detail, label) in [(0, "Accessibility", "Read, move and resize windows on enabled Spaces.", access),
             (1, "Input Monitoring", "Recognize keyboard shortcuts and window edge drags.", input)] {
             let button = NSButton(title: "Open " + title, target: self, action: #selector(openSettings))

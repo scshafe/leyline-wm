@@ -1,6 +1,8 @@
 # Troubleshooting
 
-Start with the menu's status and:
+Open **Permissions and Diagnostics…** in the Leyline menu for the current
+status, suggested fixes and a check of both macOS permissions. The copied
+report omits local application labels and window titles. For more detail run
 
 ```sh
 ley doctor
@@ -18,7 +20,7 @@ Accessibility trust or an active input tap.
 | The menu stays on *Starting* | The desktop cannot yet be verified. Check the status row and `health.resident.unsettled_retry` in `ley resident`. Leyline retries automatically, with waits from 100 ms to 5 seconds. Restart requests a fresh read. |
 | The menu shows *Recovery needed* | Restore the indicated permission, valid settings or readable and writable saved state. With management ON, Leyline checks again automatically. If macOS still withholds permission after an update, remove the old entry and grant access to the installed app again. |
 | The icon is red while Leyline is *Running* | A layout pass still needs verification. Check `world.layout_unsettled.spaces`. The retry waits up to one minute between layout passes. Inactive Spaces resume when visible and enabled. |
-| The menu shows *Not tiled: …* | That window would not take the frame Leyline gave it in three layout passes over at least 5 seconds while other windows did, so Leyline tiled the others without it. It stays where it is until it closes, its application quits or you choose **Restart Leyline**, which tries it again. Its row in `world.windows` carries `set_aside` with the reason. *(not readable)* after an application's name means Accessibility never listed that window, or reading its attributes kept failing, so Leyline finished reading the desktop without it. The line stays while that window is open, including on another Space; `world.observation.unreadable_windows` lists these, and Leyline admits one by itself at the next full read in which it can be read |
+| The menu shows *Not tiled: …* | That window would not take the frame Leyline gave it in three layout passes over at least 5 seconds while other windows did, so Leyline tiled the others without it. Activate its application after 30 seconds to retry with fresh window information, or choose **Restart Leyline** to retry immediately. Its row in `world.windows` carries `set_aside` with the reason. *(not readable)* after an application's name means Accessibility never listed that window, or reading its attributes kept failing, so Leyline finished reading the desktop without it. The line stays while that window is open, including on another Space; `world.observation.unreadable_windows` lists these, and Leyline admits one by itself at the next full read in which it can be read |
 | Caps Lock + key does nothing | Caps Lock must be mapped to Hyper externally; test Command+Control+Option+Shift + key |
 | Space toggle unavailable | The resident needs complete trustworthy identity for the focused ordinary desktop Space |
 | A resize or move refuses | Application minima, stale observation, missing source/destination or an infeasible common cut |

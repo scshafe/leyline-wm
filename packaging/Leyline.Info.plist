@@ -2,6 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <!-- The packager stamps both bundle versions from the root VERSION file. -->
+<key>CFBundleIconFile</key><string>Leyline.icns</string>
 <key>CFBundleIdentifier</key><string>org.leyline</string>
 <key>CFBundleName</key><string>Leyline</string>
 <key>CFBundleDisplayName</key><string>Leyline</string>

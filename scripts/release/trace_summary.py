@@ -19,6 +19,8 @@ def summarize(data):
             continue
         # Never copy free-form action names, request IDs, titles or reasons.
         origin = event.get('origin')
+        if origin == 'input':
+            origin = 'keyboard'
         if origin not in ('pointer', 'keyboard', 'internal_reconcile', 'menu', 'socket'):
             origin = 'other'
         # Effector completions can carry only the terminal status.

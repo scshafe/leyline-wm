@@ -8,6 +8,7 @@ struct ResizePointer: Sendable {
     let phase: Phase
     let point: CGPoint
     let time: UInt64
+    var learn = true
 }
 
 /// @canonical native_resize -- match one edge gesture to a real, anchored
@@ -17,7 +18,7 @@ struct NativeResize: Sendable {
     static let hitSlop = 10.0
     static let pressureDistance = 18.0
     static let settleNs: UInt64 = 80_000_000
-    static let sampleNs: UInt64 = 33_000_000
+    static let sampleNs: UInt64 = 16_666_667
 
     struct Axis: Sendable {
         let edge: NavDirection
@@ -26,15 +27,22 @@ struct NativeResize: Sendable {
         var size: Double
         var lastMotion: UInt64
         var pointerAtMotion: Double
+        var furthestInward: Double?
         var moved = false
         var confirmed = false
 
         mutating func sample(size actual: Double, pointer: Double, time: UInt64, released: Bool) {
             let inward = edge == .west || edge == .north ? 1.0 : -1.0
-            if abs(actual - size) > 1 {
-                size = actual
+            // Reversing away from a stop discards earlier pressure. Jitter
+            // of up to two points is normal at a stationary edge.
+            let travel = pointer * inward
+            if abs(actual - size) > 1 || travel < (furthestInward ?? travel) - 2 {
+                furthestInward = travel
                 lastMotion = time
                 pointerAtMotion = pointer
+            } else { furthestInward = max(travel, furthestInward ?? travel) }
+            if abs(actual - size) > 1 {
+                size = actual
                 moved = true
             }
             // Require actual shrink, then further inward travel against a
@@ -118,8 +126,9 @@ struct NativeResize: Sendable {
         frameChanged = frame != f
         frame = f
         released = event.phase == .up
-        horizontal?.sample(size: f.w, pointer: event.point.x, time: event.time, released: released)
-        vertical?.sample(size: f.h, pointer: event.point.y, time: event.time, released: released)
+        let calibrate = released && event.learn
+        horizontal?.sample(size: f.w, pointer: event.point.x, time: event.time, released: calibrate)
+        vertical?.sample(size: f.h, pointer: event.point.y, time: event.time, released: calibrate)
         return true
     }
 
@@ -159,5 +168,41 @@ struct NativeResize: Sendable {
             result = resized
         }
         return result
+    }
+}
+
+/// The single event-tap producer reserves a terminal slot at mouse-down.
+/// Saturation skips whole gestures or motion, never an admitted button-up.
+final class ResizeAdmission: @unchecked Sendable {
+    // Only the tap increments these counters. The controller can only
+    // decrement them, so checking capacity before incrementing is safe.
+    // A stopped tap may leave a gesture without a terminal event.
+    private let gestures = ResidentAtomic<Int>(0)
+    private let motion = ResidentAtomic<Int>(0)
+    private var open = false // producer only
+
+    func admit(_ phase: ResizePointer.Phase) -> Bool {
+        switch phase {
+        case .down:
+            guard !open, gestures.load(ordering: .acquiring) < 3 else { return false }
+            gestures.wrappingAdd(1, ordering: .acquiringAndReleasing)
+            open = true
+            return true
+        case .drag:
+            guard open, motion.load(ordering: .acquiring) < 2 else { return false }
+            motion.wrappingAdd(1, ordering: .acquiringAndReleasing)
+            return true
+        case .up, .cancel:
+            defer { open = false }
+            return open
+        }
+    }
+
+    func finished(_ phase: ResizePointer.Phase) {
+        switch phase {
+        case .down: break
+        case .drag: motion.wrappingAdd(-1, ordering: .acquiringAndReleasing)
+        case .up, .cancel: gestures.wrappingAdd(-1, ordering: .acquiringAndReleasing)
+        }
     }
 }

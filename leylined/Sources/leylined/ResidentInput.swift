@@ -79,6 +79,8 @@ final class ResidentInput: @unchecked Sendable {
     private let stoppedCallbacksLock = NSLock()
     private var stoppedCallbacks: [@Sendable () -> Void] = []
 
+    let preferences = ResidentAtomic<UInt64>(InputPreferences().packed)
+    private var gesturePreferences: UInt64?
     private let pointerSample: @Sendable (ResizePointer) -> Void
     private var lastDrag: UInt64 = 0 // tap thread only
 
@@ -326,6 +328,10 @@ final class ResidentInput: @unchecked Sendable {
         CGEvent.tapEnable(tap: created, enable: false)
         CFRunLoopRemoveSource(loop, source, .commonModes)
         CFMachPortInvalidate(created)
+        if gesturePreferences != nil {
+            pointerSample(.init(phase: .cancel, point: .zero, time: DispatchTime.now().uptimeNanoseconds))
+            gesturePreferences = nil
+        }
         tap = nil
         tapLoop = nil
         tapInstalled.store(false, ordering: .releasing)
@@ -334,6 +340,7 @@ final class ResidentInput: @unchecked Sendable {
 
     private func receive(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            gesturePreferences = nil
             pointerSample(.init(phase: .cancel, point: .zero, time: DispatchTime.now().uptimeNanoseconds))
             osDisabledCount.wrappingAdd(1, ordering: .relaxed)
             // No main-thread or action-queue lock. This gate prevents an OS
@@ -347,11 +354,25 @@ final class ResidentInput: @unchecked Sendable {
         }
         if type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp {
             let now = DispatchTime.now().uptimeNanoseconds
-            if desiredRunning.load(ordering: .acquiring), routing.isAccepting,
+            let word = preferences.load(ordering: .acquiring)
+            if gesturePreferences != nil && gesturePreferences != word {
+                pointerSample(.init(phase: .cancel, point: .zero, time: now))
+                gesturePreferences = nil
+            }
+            if type == .leftMouseDown && gesturePreferences != nil {
+                pointerSample(.init(phase: .cancel, point: .zero, time: now))
+            }
+            if type == .leftMouseDown { gesturePreferences = word & InputPreferences.tileMask == 0 ? nil : word }
+            defer { if type == .leftMouseUp { gesturePreferences = nil } }
+            if gesturePreferences != nil && (!routing.isAccepting || !desiredRunning.load(ordering: .acquiring)) {
+                pointerSample(.init(phase: .cancel, point: .zero, time: now))
+                gesturePreferences = nil
+            }
+            if gesturePreferences != nil,
                type != .leftMouseDragged || now &- lastDrag >= NativeResize.sampleNs {
                 lastDrag = type == .leftMouseDragged ? now : 0
                 pointerSample(.init(phase: type == .leftMouseDown ? .down : type == .leftMouseUp ? .up : .drag,
-                                    point: event.location, time: now))
+                                    point: event.location, time: now, learn: word & InputPreferences.learnMask != 0))
             }
             return Unmanaged.passUnretained(event)
         }
@@ -390,7 +411,8 @@ final class ResidentInput: @unchecked Sendable {
         if event.flags.contains(.maskAlternate) { flags.insert(.alt) }
         if event.flags.contains(.maskShift) { flags.insert(.shift) }
         if event.flags.contains(.maskSecondaryFn) { flags.insert(.fn) }
-        let chord = routing.configuration.decode.chord(keyCode: code, flags: flags)
+        let chord = InputPreferences.chord(preferences.load(ordering: .acquiring), decode: routing.configuration.decode,
+                                           code: code, flags: flags)
         let generation = routing.generation
         let route = chord.flatMap { routing.route(for: $0) }
         if owned != nil, !ResidentActionIDs.repeatRoutes(held: owned?.actionId, routed: route?.actionId) { return nil }

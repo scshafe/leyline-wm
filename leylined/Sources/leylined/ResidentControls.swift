@@ -16,6 +16,7 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     private let setup: ResidentSetup
     private var menuItem: NSStatusItem?
     private var displayedIcon: ResidentStatusIconState?
+    private let preferences = ResidentSettingsPanel()
     private let menu = NSMenu(title: "Leyline")
     private let spaceMenuRow = NSMenuItem(title: "Space unavailable", action: nil, keyEquivalent: "")
     private let healthRow = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
@@ -37,7 +38,8 @@ final class ResidentControls: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.addItem(healthRow)
         setAsideRow.isEnabled = false; setAsideRow.isHidden = true
-        setAsideRow.toolTip = "Leyline could not place or read this window, so it tiled the others. Restart Leyline to try it again."
+        spaceMenuRow.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+        windowsRow.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: nil)
         menu.addItem(setAsideRow)
         spaceMenuRow.target = self
         spaceMenuRow.action = #selector(toggleSpace)
@@ -46,10 +48,16 @@ final class ResidentControls: NSObject, NSMenuDelegate {
         windowsRow.submenu = windowsMenu
         menu.addItem(windowsRow)
         menu.addItem(.separator())
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        settings.target = self
+        menu.addItem(settings)
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Window management"))
         for (title, selector) in [("Start Leyline", #selector(startLeyline)),
                                   ("Stop Leyline", #selector(stopLeyline)),
                                   ("Restart Leyline", #selector(restartLeyline)),
-                                  ("Hard reset Leyline", #selector(hardResetLeyline))] {
+                                  ("Reset Saved Layouts…", #selector(hardResetLeyline))] {
             let row = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             row.target = self
             menu.addItem(row)
@@ -110,7 +118,15 @@ final class ResidentControls: NSObject, NSMenuDelegate {
     @objc private func startLeyline() { onLifecycle(.start) }
     @objc private func stopLeyline() { onLifecycle(.stop) }
     @objc private func restartLeyline() { onLifecycle(.restart) }
-    @objc private func hardResetLeyline() { onLifecycle(.hardReset) }
+    @objc private func showSettings() { preferences.show() }
+    @objc private func hardResetLeyline() {
+        let alert = NSAlert()
+        alert.messageText = "Reset saved layouts?"
+        alert.informativeText = "Leyline will archive its current layout history and rebuild the layout from open windows."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Reset Layouts").hasDestructiveAction = true
+        if alert.runModal() == .alertSecondButtonReturn { onLifecycle(.hardReset) }
+    }
     @objc private func selectWindow(_ sender: NSMenuItem) {
         guard let id = (sender.representedObject as? NSNumber)?.int64Value,
               let action = state.selectionAction(windowID: id) else { NSSound.beep(); return }
@@ -126,6 +142,14 @@ final class ResidentControls: NSObject, NSMenuDelegate {
             button.image = ResidentStatusIcon.make(state.iconState)
             button.setAccessibilityLabel("Open Leyline menu, " + state.iconState.rawValue)
         }
+        // Menu entries are frozen at open. Revalidate them only while
+        // tracking and again at selection, never on unrelated closed frames.
+        guard state.menuTracking else { return }
+        let running = state.desiredRunning ?? state.globallyRunning
+        menu.items.first { $0.action == #selector(startLeyline) }?.isHidden = running && state.globallyRunning
+        menu.items.first { $0.action == #selector(stopLeyline) }?.isHidden = !running && !state.globallyRunning
+        healthRow.image = NSImage(systemSymbolName: state.unavailableReason == nil ? "circle.fill" : "exclamationmark.triangle",
+                                  accessibilityDescription: nil)
         healthRow.title = state.unavailableReason.map(ResidentControlsState.humanReason) ?? state.status
         healthRow.isEnabled = false
         setAsideRow.title = state.setAsideSummary ?? ""
@@ -140,7 +164,6 @@ final class ResidentControls: NSObject, NSMenuDelegate {
                     action: #selector(selectWindow(_:)), keyEquivalent: "")
                 row.target = self
                 row.representedObject = NSNumber(value: entry.windowID)
-                row.toolTip = "Select window \(entry.windowID) on this Space"
                 row.setAccessibilityLabel("Select " + entry.title + (entry.obscured ? ", obscured window" : ""))
                 windowsMenu.addItem(row)
             }
