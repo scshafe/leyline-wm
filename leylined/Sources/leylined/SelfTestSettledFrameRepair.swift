@@ -41,6 +41,29 @@ func runLateFrameWriteScenarios(test: inout SelfTest) {
     test.check(ResidentLateFrameWrite.budgetNs <= 300_000_000
         && UInt64(ResidentLateFrameWrite.pollIntervalMicroseconds) * 1_000 < ResidentLateFrameWrite.budgetNs,
         "late-frame-write/bounded-poll-budget")
+
+    // The poll on a fake clock: each read costs 100 ms, as a busy app's timeout does.
+    func poll(_ reads: [Frame?], authorizedReads: Int = .max) -> (Frame?, Int) {
+        var clock: UInt64 = 0, index = 0
+        let answer = ResidentLateFrameWrite.awaitAnswer(.size, before: before, frame: { $0 },
+            authorized: { index < authorizedReads },
+            read: { () -> Frame? in
+                clock += 100_000_000
+                defer { index += 1 }
+                return index < reads.count ? reads[index] : nil
+            },
+            now: { clock }, pause: { clock += 25_000_000 })
+        return (answer, index)
+    }
+    let landed = Frame(x: 1, y: 656, w: 2046, h: 495)
+    let (afterTimedOutRead, readsUntilAnswer) = poll([nil, landed])
+    test.check(afterTimedOutRead == landed && readsUntilAnswer == 2,
+        "late-frame-write/a-timed-out-readback-keeps-waiting-for-the-answer")
+    let (never, readsUntilDeadline) = poll([nil, before, nil, before, nil])
+    test.check(never == nil && readsUntilDeadline >= 2 && readsUntilDeadline <= 3,
+        "late-frame-write/unanswered-write-stops-at-the-budget")
+    test.check(poll([landed], authorizedReads: 0).0 == nil,
+        "late-frame-write/lost-authority-ends-the-wait")
 }
 
 /// A display showing an identified native full-screen Space has an exact non-desktop

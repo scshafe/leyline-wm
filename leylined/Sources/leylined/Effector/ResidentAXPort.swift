@@ -82,6 +82,24 @@ enum ResidentLateFrameWrite {
         case .position: return abs(observed.x - before.x) > tolerance || abs(observed.y - before.y) > tolerance
         }
     }
+
+    /// Polls `read` until the attribute moved or the budget ends. An application
+    /// still busy applying the write times the readback out as well, so a failed
+    /// read is "not yet", never the end of the wait; only lost authority is.
+    static func awaitAnswer<Readback>(_ attribute: Attribute, before: Frame,
+                                      frame: (Readback) -> Frame,
+                                      authorized: () -> Bool,
+                                      read: () -> Readback?,
+                                      now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+                                      pause: () -> Void = { usleep(pollIntervalMicroseconds) }) -> Readback? {
+        let deadline = now() + budgetNs
+        while now() < deadline {
+            pause()
+            guard authorized() else { return nil }
+            if let observed = read(), answered(attribute, before: before, observed: frame(observed)) { return observed }
+        }
+        return nil
+    }
 }
 
 /// The sole live setter adapter. One worker and one pending launch bound IO
@@ -368,17 +386,13 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 // After -25204, poll for the application's late answer. True (with
                 // `current` holding the answering readback) when the written attribute moved.
                 func answeredLate(_ attribute: ResidentLateFrameWrite.Attribute, before: Frame) -> Bool {
-                    let deadline = DispatchTime.now().uptimeNanoseconds + ResidentLateFrameWrite.budgetNs
-                    while DispatchTime.now().uptimeNanoseconds < deadline {
-                        usleep(ResidentLateFrameWrite.pollIntervalMicroseconds)
-                        guard authorizedGeneration(launch) != nil,
-                              case .success(let observed) = read(launch, windowID: windowID) else { return false }
-                        if ResidentLateFrameWrite.answered(attribute, before: before, observed: observed.observation.frame) {
-                            current = observed
-                            return true
-                        }
-                    }
-                    return false
+                    guard let observed = ResidentLateFrameWrite.awaitAnswer(attribute, before: before,
+                        frame: { (readback: Readback) in readback.observation.frame },
+                        authorized: { authorizedGeneration(launch) != nil },
+                        read: { if case .success(let readback) = read(launch, windowID: windowID) { readback } else { nil } })
+                    else { return false }
+                    current = observed
+                    return true
                 }
                 func issuePosition() -> String? {
                     guard authorizedGeneration(launch) != nil else { return "effect_invalidated_between_frame_writes" }

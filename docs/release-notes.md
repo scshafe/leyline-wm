@@ -1,5 +1,14 @@
 # Release notes
 
+## 1.0.9
+
+Changes since 1.0.8:
+
+- Fixed: Messages could still stop Leyline at "Recovery needed" during startup.
+  While Messages was busy applying a new size, Leyline's check of the window
+  timed out as well and ended the wait early. Leyline now keeps checking for the
+  full 300 ms.
+
 ## 1.0.8
 
 Changes since 1.0.7:

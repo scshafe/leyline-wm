@@ -1,6 +1,6 @@
 # Core window-manager contract
 
-Leyline 1.0.8 manages eligible tiled windows, borders, move previews and controls
+Leyline 1.0.9 manages eligible tiled windows, borders, move previews and controls
 in one native `leylined` resident. On-demand CLI clients and the independent
 Finder Recovery app do not own layout authority.
 
@@ -147,7 +147,8 @@ Keep input receipt, complete observation, pure plan, journaled commit, issued
 setter, verified readback, renderer submission and physically visible change
 separate. A frame setter that returns `-25204` (the AX messaging timeout) is
 issued only if a readback within 300 ms shows the written size or origin moved;
-otherwise it fails as before. Readback does not certify a visible frame; test fixtures do not certify
+a readback that also times out keeps the wait going until then. Otherwise it
+fails as before. Readback does not certify a visible frame; test fixtures do not certify
 physical input or live recovery timing. See [model/layout correspondence](../model-layout-correspondence.md)
 and [responsiveness requirements](event-driven-responsiveness.md).
 
