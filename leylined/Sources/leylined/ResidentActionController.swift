@@ -398,6 +398,10 @@ final class ResidentActionController: @unchecked Sendable {
         let fencedRequests = effectFenceRequests.removeValue(forKey: snapshot.revision) ?? []
         let ignoredLifecycle = ignoredLifecycleRevisions.remove(snapshot.revision) != nil
         let worldEvent = snapshot.world.worldEvent
+        if WorldEvent.hardInvalidating.contains(worldEvent) || !snapshot.world.managementEnabled {
+            dragCandidates.removeAll()
+            pendingRelease = nil
+        }
         let needsReconcile = available
             && snapshot.world.managementEnabled
             && (WorldEvent.reconcileTriggers.contains(worldEvent)
@@ -1011,6 +1015,7 @@ final class ResidentActionController: @unchecked Sendable {
                 request: candidate.request, store: priorFixed)
             guard learned != prior || learnedFixed != priorFixed else { setMinimumStatus("no_proven_floor_change"); continue }
             state["minimum_sizes"] = learned
+            state["minimum_evidence_version"] = .int(2)
             if learnedFixed != priorFixed { state["fixed_aspect_apps"] = learnedFixed }
             var replacedMove = false
             if clamped, candidate.request.actionID.hasPrefix("move."), state["interaction"] == nil,
@@ -1076,8 +1081,67 @@ final class ResidentActionController: @unchecked Sendable {
     /// The same explicit one-shot evidence event used by the real AX port.
     func expireEvidence(at timestampNanos: UInt64) { effector.expireEvidence(at: timestampNanos) }
 
+    // The tap only enqueues bounded work. All gesture and layout state lives on
+    // the same serial lane as keyboard planning, never on the tap thread.
+    private let pointerSlots = DispatchSemaphore(value: 8)
+    private var dragCandidates: [NativeResize] = []
+    private var pendingRelease: ResizePointer?
+    private var sawDrag = false
+
+    func pointerSample(_ event: ResizePointer) {
+        guard pointerSlots.wait(timeout: .now()) == .success else { return }
+        queue.async { [self] in
+            defer { pointerSlots.signal() }
+            switch event.phase {
+            case .down, .cancel:
+                pendingRelease = nil
+                dragCandidates.removeAll()
+                sawDrag = false
+                guard event.phase == .down, commandLaneIdle else { return }
+                let world = server.worldState
+                guard world.managementEnabled, world.at(path: "mode") == .string("default") else { return }
+                dragCandidates = (world.at(path: "windows")?.arrayValue ?? []).compactMap {
+                    NativeResize(window: $0, world: world, down: event)
+                }
+            case .drag:
+                guard !dragCandidates.isEmpty else { return }
+                sawDrag = true
+                sampleResize(event)
+            case .up:
+                guard sawDrag, !dragCandidates.isEmpty else { dragCandidates.removeAll(); return }
+                sampleResize(event)
+            }
+        }
+    }
+
+    private func sampleResize(_ event: ResizePointer) {
+        guard !dragCandidates.isEmpty else { return }
+        guard commandLaneIdle else {
+            // Coalesce intermediate motion but retain button-up for the
+            // effector completion that frees the command lane.
+            if event.phase == .up { pendingRelease = event }
+            return
+        }
+        let snapshot = server.committedSnapshot
+        guard snapshot.world.managementEnabled else { dragCandidates.removeAll(); return }
+        dragCandidates = dragCandidates.compactMap { candidate in
+            var updated = candidate
+            guard candidate.matches(snapshot.world), let frame = candidate.readFrame(),
+                  updated.observe(frame, event: event) else { return nil }
+            return updated
+        }
+        defer { if event.phase == .up { dragCandidates.removeAll() } }
+        let moved = dragCandidates.filter(\.moved)
+        guard moved.count == 1, let drag = moved.first else { return }
+        // Lock onto the moving window before moving any of its neighbors.
+        dragCandidates = [drag]
+        desired = snapshot.world.at(path: "model_state") ?? .object([:])
+        execute(actionID: NativeResize.action, requestID: UUID().uuidString, arguments: .object([:]),
+                receipt: event.time, drag: drag)
+    }
+
     private func execute(actionID: String, requestID: String, arguments: JSONValue,
-                         receipt: UInt64, expectedRevision: UInt64? = nil) {
+                         receipt: UInt64, expectedRevision: UInt64? = nil, drag: NativeResize? = nil) {
         lock.lock(); requestActions[requestID] = actionID
         let isNewSource = commandSources[requestID] == nil
         let provenanceKeys = ["source_event", "source_event_revision", "source_event_receipt_uptime_ns", "source_receipt_boundary",
@@ -1086,7 +1150,7 @@ final class ResidentActionController: @unchecked Sendable {
         let provenance = JSONObject(unordered: Dictionary(uniqueKeysWithValues: provenanceKeys.compactMap { key in
             arguments.at(path: key).map { (key, $0) }
         }))
-        let source = commandSources[requestID] ?? CommandSource(actionID: actionID, origin: "internal_reconcile",
+        let source = commandSources[requestID] ?? CommandSource(actionID: actionID, origin: drag == nil ? "internal_reconcile" : "pointer",
             inputGeneration: nil, receipt: receipt, admissionGeneration: admissionGeneration, eventProvenance: provenance)
         commandSources[requestID] = source
         if actionID == ResidentActionIDs.worldReconcile {
@@ -1160,7 +1224,10 @@ final class ResidentActionController: @unchecked Sendable {
             scoped["active_space_key"] = .string(target); scoped["space_enabled"] = .bool(true)
             world = .object(scoped)
         }
-        var plan = ResidentPlanner.plan(actionID: actionID, state: desired, world: world, arguments: arguments)
+        if let drag, !drag.matches(snapshot.world) || desired != snapshot.world.at(path: "model_state") {
+            finish(requestID: requestID, status: .refused, reason: "native_resize_context_changed"); return
+        }
+        var plan = ResidentPlanner.plan(actionID: actionID, state: desired, world: world, arguments: arguments, drag: drag)
         let preservedMove = plan.reason == "interaction_context_invalid" && actionID.hasPrefix("move.")
             && Self.moveIntentScopeMatches(desired, snapshot: snapshot)
         let replacementPreview = plan.reason == "move_candidate_stale" || (preservedMove
@@ -1195,9 +1262,16 @@ final class ResidentActionController: @unchecked Sendable {
         }
         plan = ResidentPlan(status: plan.status, reason: plan.reason, state: boundState,
             targets: plan.targets, focusTarget: plan.focusTarget)
-        guard let targets = ResidentPlanner.unappliedTargets(plan.targets,
-                windows: snapshot.world.at(path: "windows")?.arrayValue ?? []) else {
+        var actual = snapshot.world.at(path: "windows")?.arrayValue ?? []
+        if let drag, let index = actual.firstIndex(where: { $0.at(path: "window_id") == .int(drag.id) }) {
+            // AX notifications may trail the observed native frame at release.
+            actual[index] = .object((actual[index].objectValue ?? [:]).merging(["frame": drag.frame.json]))
+        }
+        guard let targets = ResidentPlanner.unappliedTargets(plan.targets, windows: actual) else {
             finish(requestID: requestID, status: .refused, reason: "overload_representation_unavailable"); return
+        }
+        if drag != nil, targets.isEmpty, plan.state == desired {
+            finish(requestID: requestID, status: .noop, reason: "native_resize_unchanged"); return
         }
         if targets.isEmpty && plan.focusTarget == nil {
             let persistentChanged = plan.state.at(path: "arrangement") != desired.at(path: "arrangement")
@@ -1254,7 +1328,7 @@ final class ResidentActionController: @unchecked Sendable {
         request.proposedState = plan.state; request.frameTargets = targets
         request.sourceInputGeneration = sourceGeneration
         request.observerEpoch = snapshot.world.at(path: "observer_epoch")?.stringValue
-        let goalIDs = Set(targets.keys).union([primaryID]).union(snapshot.world.at(path: "focus.window_id")?.intValue.map { [String($0)] } ?? [])
+        let goalIDs = Set(targets.keys).union([primaryID]).union(drag.map { [String($0.id)] } ?? []).union(snapshot.world.at(path: "focus.window_id")?.intValue.map { [String($0)] } ?? [])
         let enabledWindows = (world.at(path: "windows")?.arrayValue ?? []).filter(\.isLiveEnabledWindow)
         let scopedKeys = Set(enabledWindows.filter {
             $0.at(path: "window_id")?.intValue.map { goalIDs.contains(String($0)) } == true
@@ -1472,6 +1546,10 @@ final class ResidentActionController: @unchecked Sendable {
                     receipt: command.receipt, expectedRevision: command.expectedRevision)
         }
         drainMinimums()
+        if let release = pendingRelease, commandLaneIdle {
+            pendingRelease = nil
+            sampleResize(release)
+        }
         drainConfirmedFocus()
     }
 

@@ -107,6 +107,15 @@ func runMinimumLearningScenarios(test: inout SelfTest) {
         "minimum/refused-rewrite-away-from-requested-position-cannot-learn")
     let topology: JSONValue = .object(["displays": .array([.object(["id": .int(1), "frame": Frame(x: 0,y: 0,w: 1600,h: 900).json])])])
     func stored(_ text: String) -> JSONValue { try! JSONValue.parse(Data(text.utf8)) }
+    var recovery = ResidentEffectRequest(requestID: request.requestID, actionID: ResidentActionIDs.worldReconcile,
+        windowID: id, expectedRevision: 3, observerGeneration: context.observerGeneration,
+        activeSpaceKey: request.activeSpaceKey, topologyRevision: context.topologyRevision, receiptNanos: 0, frame: target)
+    recovery.windowApplicationKeys = request.windowApplicationKeys
+    test.check(ResidentMinimumLearning.learnedStore(evidence: [refusedTwice!], request: recovery,
+        store: .object([:]), topology: topology) == .object([:]), "minimum/recovery-unchanged-rewrite-never-teaches")
+    test.check(ResidentMinimumLearning.learnedStore(evidence: [settledClamp], request: recovery,
+        store: .object([:]), topology: topology).objectValue?["fixture.app"]?.at(path: "w")?.numberValue == clamp.w,
+        "minimum/recovery-shrink-progress-still-teaches")
     // Live shape 2026-10-16: the iOS Simulator's device window held 489x1047 against a
     // 511x641 tile, short on one axis and over on the other, through the identical rewrite.
     func rewritten(_ frame: Frame) -> ResidentMinimumEvidence? {

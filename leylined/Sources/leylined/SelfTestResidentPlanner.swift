@@ -106,6 +106,53 @@ func runResidentPlannerCompletionScenarios(tests: inout SelfTest) {
         tests.check(false, "planner-completion/fixture-load"); return
     }
     let fixture = NativeLayoutFixture(value: value), topology = fixture.topology
+    // The right column has two interior horizontal dividers. Shrink its
+    // middle window from the upper left, then reverse to the initial tile.
+    let dragWorld = fixture.world("walk", focus: 7)
+    let dragState = fixture.state("walk")
+    let initial = Frame(x: 400, y: 200, w: 600, h: 200)
+    let down = ResizePointer(phase: .down, point: CGPoint(x: 400, y: 200), time: 1)
+    var row = dragWorld.at(path: "windows")!.arrayValue!.window(7)!.objectValue!
+    row["app"] = .string("fixture")
+    guard var gesture = NativeResize(window: .object(row), world: dragWorld, down: down) else {
+        tests.check(false, "native-resize/edge-hit"); return
+    }
+    let smaller = Frame(x: 473, y: 236, w: 527, h: 164)
+    let moving = ResizePointer(phase: .drag, point: CGPoint(x: 473, y: 236), time: 20_000_000)
+    var movingWindow = gesture
+    tests.check(!movingWindow.observe(Frame(x: 473, y: 236, w: 600, h: 200), event: moving),
+        "native-resize/reject-title-bar-translation")
+    tests.check(gesture.observe(smaller, event: moving), "native-resize/match-two-anchored-edges")
+    let live = ResidentPlanner.plan(actionID: NativeResize.action, state: dragState, world: dragWorld, drag: gesture)
+    tests.check(live.status == .accepted && live.targets.at(path: "7") == nil
+        && live.targets.at(path: "1.frame") == Frame(x: 0, y: 0, w: 473, h: 600).json
+        && live.targets.at(path: "20.frame") == Frame(x: 473, y: 0, w: 527, h: 236).json
+        && live.targets.at(path: "13.frame") == Frame(x: 473, y: 400, w: 527, h: 200).json,
+        "native-resize/only-neighbors-follow-grabbed-corner")
+    var reverse = gesture
+    let returned = reverse.observe(initial, event: .init(phase: .up, point: down.point, time: 180_000_000))
+    let reversed = ResidentPlanner.plan(actionID: NativeResize.action, state: live.state, world: dragWorld, drag: reverse)
+    tests.check(returned && reversed.targets.at(path: "7.frame") == initial.json,
+        "native-resize/reversal-preserves-checkpoint-and-does-not-drift")
+    var ordinary = gesture
+    let prior: JSONValue = .object(["fixture": .object(["w": .int(900), "h": .int(100)])])
+    tests.check(ordinary.observe(smaller, event: .init(phase: .up, point: moving.point, time: 180_000_000))
+        && ordinary.minimums(prior, app: "fixture") == .object(["fixture": .object(["h": .int(100)])])
+        && ordinary.minimums(.object([:]), app: "fixture") == .object([:]),
+        "native-resize/voluntary-stop-only-disproves-larger-floor")
+    tests.check(gesture.observe(smaller, event: .init(phase: .up, point: CGPoint(x: 502, y: 237), time: 180_000_000))
+        && gesture.minimums(.object([:]), app: "fixture") == .object(["fixture": .object(["w": .int(527)])]),
+        "native-resize/pressure-calibrates-only-stationary-axis")
+    var expiredDragWorld = dragWorld.objectValue!
+    expiredDragWorld["observer_epoch"] = .string("different")
+    tests.check(ResidentPlanner.plan(actionID: NativeResize.action, state: dragState, world: .object(expiredDragWorld),
+                                    drag: gesture).status == .refused, "native-resize/obsolete-gesture-refused")
+    let wall = fixture.arrangement("resize_face")
+    tests.check(ResidentPlanner.resize(arrangement: wall, topology: topology, sourceID: 2, direction: .west,
+                                      step: 51, grabbedEdge: .east) == wall, "native-resize/wall-never-moves-opposite-divider")
+    tests.check(Minsize.retiringDisplaySizes(.object(["fixture": .object(["w": .int(999), "h": .int(300)])]),
+                                        topology: Project.normTopology(topology)) == .object(["fixture": .object(["h": .int(300)])]),
+                "native-resize/legacy-display-sized-axis-retired")
     tests.check(value.at(path: "scenes")?.objectValue?.count == 10, "planner-completion/ten-independent-frozen-scenes")
     func adopt(_ name: String) -> JSONValue {
         Arrangement.bridgeArrangementNativeAdopt(store: fixture.arrangement(name),

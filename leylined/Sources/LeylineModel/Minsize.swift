@@ -88,10 +88,28 @@ public enum Minsize {
         return changed ? .object(out) : store
     }
 
+    /// Old checkpoints could record an entire display as an app minimum after
+    /// two ignored writes. Retire only matching axes on the first upgrade pass.
+    public static func retiringDisplaySizes(_ store: JSONValue, topology: NormTopology) -> JSONValue {
+        var table = store.objectValue ?? [:]
+        for (app, entry) in store.objectValue ?? [:] {
+            var axes = entry.objectValue ?? [:]
+            for (axis, size) in entry.objectValue ?? [:] {
+                guard let value = size.numberValue else { continue }
+                if topology.displays.contains(where: { display in
+                    [display.frame, display.usable].contains {
+                        abs((axis == "w" ? $0.w : $0.h) - value) <= learnHysteresis
+                    }
+                }) { axes.removeValue(forKey: axis) }
+            }
+            if axes.isEmpty { table.removeValue(forKey: app) } else { table[app] = .object(axes) }
+        }
+        return .object(table)
+    }
+
     // stamp_min_sizes_arr — refresh known floors onto each binding and every stack member.
     public static func stampMinSizesArr(arr: JSONValue, store: JSONValue, observed: [JSONValue], topo: JSONValue?) -> JSONValue {
-        guard arr.at(path: "segments") != nil, arr.at(path: "segments") != .null,
-              !(store.objectValue ?? [:]).isEmpty else { return arr }
+        guard arr.at(path: "segments") != nil, arr.at(path: "segments") != .null else { return arr }
         let caps = usableCaps(topo)
         var appById: [String: String] = [:]
         for w in observed {

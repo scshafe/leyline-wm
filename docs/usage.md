@@ -42,15 +42,30 @@ OFF or full-screen Space.
 
 ## Resize
 
+### Mouse and trackpad
+
+In normal mode, drag the edge between two tiles using the native macOS
+resize cursor. Neighboring tiles follow the shared divider. Drag a corner
+where two dividers meet to adjust both. On release the window fits back
+into the available tile. Display edges stay fixed. A title-bar drag moves
+the window normally and does not rearrange tiles.
+
+To teach a minimum, start with a larger window and shrink it until it stops.
+Continue moving inward another 18 points or more while the edge stays still
+for at least 80 ms, then release. Width and height are learned separately
+for that application across Spaces. Stopping at a preferred size saves the
+split without teaching a minimum. Dragging smaller than a stale minimum
+clears it, even when another window of the same app is larger.
+
+### Keyboard
+
 Enter with Hyper + R, release the modifiers, then press H / J / K / L to move a
 shared boundary by 40 points. Adjacent windows resize together. At a display wall,
 Leyline adjusts the opposite interior boundary. Known application minimum sizes
 limit movement: when a step cannot move, the window whose minimum holds the
 boundary is shaded red for a moment and resize mode stays active. The same
 happens when an application refuses a smaller size: the boundary settles where
-the window stopped and you can keep resizing. A recorded minimum that is too
-large corrects itself once you drag that window smaller by hand: the next resize
-step or layout pass lowers the minimum to the size the window now stands at.
+the window stopped and you can keep resizing.
 Escape exits; completed resize steps remain applied. F20 (for example, sent by a keyboard
 remapper) exits move or resize mode immediately.
 

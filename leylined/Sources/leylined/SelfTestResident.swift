@@ -98,7 +98,9 @@ private func runResidentInputChecks(home: String, test: inout SelfTest) {
     runResidentSpaceShortcutChecks(configuration: input.routing.configuration, home: home, test: &test)
     let mouseMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue)
         | (1 << CGEventType.mouseMoved.rawValue) | (1 << CGEventType.scrollWheel.rawValue)
-    test.check(ResidentInput.keyboardEventMask & UInt64(mouseMask) == 0, "resident/tap-mask-keyboard-only")
+    test.check(ResidentInput.tapMask & UInt64(mouseMask) == 1 << CGEventType.leftMouseDown.rawValue
+        && ResidentInput.tapMask & (1 << CGEventType.leftMouseDragged.rawValue) != 0
+        && ResidentInput.tapMask & (1 << CGEventType.leftMouseUp.rawValue) != 0, "resident/tap-only-left-button-gesture-and-keys")
     test.check(["nav.focus.west", "resize.adjust.east", "move.cursor.north"].allSatisfy(ResidentActionIDs.repeats)
         && ["move.start", "resize.start", "move.off", "resize.off", "move.cancel", "move.execute.auto", "move.drop",
             "move.execute.swap", "move.rotate", "move.level.up", "service.restart",

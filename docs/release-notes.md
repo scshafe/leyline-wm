@@ -1,5 +1,20 @@
 # Release notes
 
+## 1.2.0
+
+- Drag a tiled window by an edge or corner to adjust shared dividers.
+  Neighbors follow the native resize. The resulting split is saved.
+- Shrink a window and continue dragging inward against a stationary edge to
+  teach its minimum width or height. An ordinary drag can clear a stale
+  minimum even if another window of the same app is larger.
+- Recovery no longer learns a larger minimum from repeated unchanged
+  frames. On upgrade, Leyline removes old minimums within four points of
+  a connected display's full or usable size on the corresponding axis.
+  Other dimensions and settings are preserved.
+
+See [Resize](usage.md#resize) for calibration and keyboard controls.
+The universal archive is ad-hoc signed and unnotarized.
+
 ## 1.1.0
 
 ### Recovery after login, wake and desktop changes

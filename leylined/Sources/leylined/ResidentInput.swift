@@ -1,4 +1,4 @@
-// Dedicated keyboard-only CGEventTap for the single resident process. Nothing
+// Dedicated keyboard and passive left-button CGEventTap for the single resident process. Nothing
 // in the callback accesses AppKit, AX, layout APIs, filesystem, or subprocesses.
 import ApplicationServices
 import CoreGraphics
@@ -78,7 +78,11 @@ final class ResidentInput: @unchecked Sendable {
     private let stoppedCallbacksLock = NSLock()
     private var stoppedCallbacks: [@Sendable () -> Void] = []
 
+    private let pointerSample: @Sendable (ResizePointer) -> Void
+    private var lastDrag: UInt64 = 0 // tap thread only
+
     static func load(home: String, supportedActionIds: Set<String> = retainedActionIds,
+                     pointerSample: @escaping @Sendable (ResizePointer) -> Void = { _ in },
                      dispatchAction: @escaping ResidentInputActionDispatch,
                      onModeChanged: @escaping @Sendable (String, UInt64, Bool) -> Bool,
                      onFaultRelease: @escaping @Sendable (ResidentInputFaultRelease) -> Void = { _ in }) throws -> ResidentInput {
@@ -92,14 +96,16 @@ final class ResidentInput: @unchecked Sendable {
             decode: decode, fsm: fsm,
             globalData: Data(contentsOf: URL(fileURLWithPath: ResidentLayout.keymap("global", home: home))),
             supportedActionIds: supportedActionIds)
-        return ResidentInput(configuration: configuration,
+        return ResidentInput(configuration: configuration, pointerSample: pointerSample,
                              dispatchAction: dispatchAction, onModeChanged: onModeChanged, onFaultRelease: onFaultRelease)
     }
 
     init(configuration: ResidentInputConfiguration,
+         pointerSample: @escaping @Sendable (ResizePointer) -> Void = { _ in },
          dispatchAction: @escaping ResidentInputActionDispatch,
          onModeChanged: @escaping @Sendable (String, UInt64, Bool) -> Bool,
          onFaultRelease: @escaping @Sendable (ResidentInputFaultRelease) -> Void = { _ in }) {
+        self.pointerSample = pointerSample
         routing = ResidentInputRouting(configuration: configuration,
                                        dispatchAction: dispatchAction, onModeChanged: onModeChanged, onFaultRelease: onFaultRelease)
     }
@@ -240,6 +246,8 @@ final class ResidentInput: @unchecked Sendable {
     static let keyboardEventMask: CGEventMask =
         (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
         | (1 << CGEventType.flagsChanged.rawValue)
+    static let tapMask: CGEventMask = keyboardEventMask | (1 << CGEventType.leftMouseDown.rawValue)
+        | (1 << CGEventType.leftMouseDragged.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
     static let keyEventMask: CGEventMask =
         (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
 
@@ -257,7 +265,7 @@ final class ResidentInput: @unchecked Sendable {
         var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
         guard CGGetEventTapList(count, &taps, &count) == .success else { return nil }
         let own = taps.prefix(Int(count)).filter {
-            $0.tappingProcess == getpid() && $0.eventsOfInterest & ~keyboardEventMask == 0
+            $0.tappingProcess == getpid() && $0.eventsOfInterest & ~tapMask == 0
         }
         return own.count == 1 ? own[0].eventsOfInterest : nil
     }
@@ -280,7 +288,7 @@ final class ResidentInput: @unchecked Sendable {
         let context = Unmanaged.passUnretained(self).toOpaque()
         guard let created = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: Self.keyboardEventMask,
+            eventsOfInterest: Self.tapMask,
             callback: { _, type, event, pointer in
                 guard let pointer else { return Unmanaged.passUnretained(event) }
                 return Unmanaged<ResidentInput>.fromOpaque(pointer).takeUnretainedValue().receive(type: type, event: event)
@@ -325,6 +333,7 @@ final class ResidentInput: @unchecked Sendable {
 
     private func receive(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            pointerSample(.init(phase: .cancel, point: .zero, time: DispatchTime.now().uptimeNanoseconds))
             osDisabledCount.wrappingAdd(1, ordering: .relaxed)
             // No main-thread or action-queue lock. This gate prevents an OS
             // callback re-enabling after global stop or watchdog release.
@@ -333,6 +342,16 @@ final class ResidentInput: @unchecked Sendable {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             portLock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if desiredRunning.load(ordering: .acquiring), routing.isAccepting,
+               type != .leftMouseDragged || now &- lastDrag >= NativeResize.sampleNs {
+                lastDrag = type == .leftMouseDragged ? now : 0
+                pointerSample(.init(phase: type == .leftMouseDown ? .down : type == .leftMouseUp ? .up : .drag,
+                                    point: event.location, time: now))
+            }
             return Unmanaged.passUnretained(event)
         }
         guard type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }

@@ -1,6 +1,6 @@
 # Core window-manager contract
 
-Leyline 1.1.0 manages eligible tiled windows, borders, move previews and controls
+Leyline 1.2.0 manages eligible tiled windows, borders, move previews and controls
 in one native `leylined` resident. On-demand CLI clients and the independent
 Finder Recovery app do not own layout authority.
 
@@ -127,8 +127,17 @@ mutation. Failure identifies genuine unlanded effects rather than pretending to
 roll back the world. Request replay is idempotent. Corrupt durable state blocks
 authority; hard reset quarantines it through the resident maintenance owner.
 
-A newly learned minimum requires actual per-axis shrink progress followed by a
-separate later identical confirmation. Cached no-op values, early mismatch and
+A native resize observes left-button events without consuming them. Match a
+real change in size with a fixed opposite edge, identity and visible Space.
+The planner moves only the grabbed faces and omits the held window from live
+effects. On release, fit it to the saved arrangement. After a shrink greater
+than four points, at least 18 points of additional inward travel against an
+unchanged edge for 80 ms can teach that axis. Smaller native frames can
+invalidate an old minimum independently of other windows.
+
+Automatic recovery requires actual per-axis shrink progress followed by a
+separate identical confirmation to raise a minimum. An explicit keyboard
+request can also establish a constraint through a repeated refused write. Cached no-op values, early mismatch and
 observation failures cannot teach a floor. A known-floor self-heal requires actual
 successful writes and later exact-identity observations. At most one bounded
 constraint replan follows the original failure.

@@ -7,7 +7,7 @@ an independent on-demand client of launchd; CLI clients use the local socket.
 
 ```mermaid
 flowchart LR
-  Keys[Keyboard event tap] --> Input[ResidentInput]
+  Keys[Keyboard and left-button event tap] --> Input[ResidentInput]
   AX[Workspace, AX and window-server Space events] --> Feed[ProjectionInputFeed]
   Input --> Authority[CoreServer and ResidentActionController]
   Feed --> Authority
@@ -34,7 +34,8 @@ flowchart LR
 | `ProjectionInputFeed` / `TargetedProjectionSnapshot` | Versioned Workspace/AX observation and trustworthy Space membership |
 | `AccessibilityFocusObserver` / `AccessibilityWorldObserver` | AX focus and window-lifecycle notifications feeding observation |
 | `CoreWindowSpaceNotifications` | Window-server reports of a window joining or leaving a Space, such as a Mission Control move |
-| `ResidentInput` / routing | One keyboard tap, native claims, sticky modes and independent safety release |
+| `ResidentInput` / routing | One tap, passive native resize samples, keyboard claims, sticky modes and independent safety release |
+| `NativeResize` | Matches anchored edge motion, measures minimum evidence and projects absolute divider positions |
 | `ResidentInputFault*` | Safety-release evidence and the short keyboard-release notice |
 | `ResidentEffector` / AX port | Bounded compound writes (with an app's `AXEnhancedUserInterface` suspended during them; a setter that times out counts only once a readback shows it applied) and identity-bound landed verification |
 | `CoreRuntimeServices` / `SettingsEvents` | Lifecycle, readiness and settings/border-file changes |

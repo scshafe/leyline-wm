@@ -165,6 +165,10 @@ enum ResidentMinimumLearning {
                   let app = request.windowApplicationKeys[id], !app.isEmpty else { continue }
             let prior = result.objectValue?[app]?.objectValue ?? [:]
             let clampAxes = settledClampAxes(proof) ?? []
+            // Recovery may encounter an app still restoring a full-screen-sized
+            // frame. Two ignored writes stop this attempt but cannot teach a floor.
+            let automatic = request.actionID == ResidentActionIDs.worldReconcile
+                || request.actionID.hasPrefix("window.") || request.actionID == NativeResize.action
             var target = proof.observed
             // Only the axes actually written may self-heal an existing floor.
             if proof.write.axes.contains(.width), prior["w"]?.numberValue != nil || clampAxes.contains(.width) { target.w = proof.write.requested.w }
@@ -180,6 +184,8 @@ enum ResidentMinimumLearning {
                       value.isFinite, value > 0 else { continue }
                 let old = prior[axis.rawValue]?.numberValue
                 guard clampAxes.contains(axis) || old.map({ value < $0 }) == true else { continue }
+                let before = axis == .width ? proof.write.before.w : proof.write.before.h
+                if automatic, value >= before - shrinkProgressMinimum, value > (old ?? 0) { continue }
                 allowed[axis.rawValue] = learnedAxis
             }
             if !allowed.isEmpty {

@@ -90,7 +90,9 @@ final class CoreRuntimeServices: @unchecked Sendable {
             }
         }
         do {
-            input = try ResidentInput.load(home: home, dispatchAction: { [weak self] action, completion in
+            input = try ResidentInput.load(home: home, pointerSample: { [weak actions] event in
+                actions?.pointerSample(event)
+            }, dispatchAction: { [weak self] action, completion in
                 guard let self else { completion(4); return }
                 if action.actionId == "service.restart" {
                     self.lifecycle(.restart); completion(0)

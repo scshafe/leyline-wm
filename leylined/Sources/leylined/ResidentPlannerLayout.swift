@@ -536,7 +536,7 @@ extension ResidentPlanner {
     /// Preferred face first, then opposite interior face; the physical translation sign is unchanged.
     /// The fixed 40-point pulse is clamped by the complete nested participant minima.
     static func resize(arrangement: JSONValue, topology: JSONValue, sourceID: Int64,
-                       direction: NavDirection, step: Double) -> JSONValue? {
+                       direction: NavDirection, step: Double, grabbedEdge: NavDirection? = nil) -> JSONValue? {
         guard let source = Arrangement.allocatedCells(arrangement, topo: topology).topped(by: sourceID) else { return nil }
         let vertical = direction == .east || direction == .west
         let axis = vertical ? "v" : "h"
@@ -548,7 +548,10 @@ extension ResidentPlanner {
         let lo = vertical ? source.frame.y : source.frame.x, hi = vertical ? source.frame.maxY : source.frame.maxX
         let paths = stride(from: source.ownerPath.count, through: 0, by: -1).map { Array(source.ownerPath.prefix($0)) }
         var chosen: (path: [String], bag: JSONValue, coordinate: Double, hit: [Int])?
-        for coordinate in [preferred, opposite] {
+        // Keyboard nudges may reach across a tile at a wall. A pointer owns
+        // only the edge actually grabbed, independent of its travel direction.
+        let coordinates = grabbedEdge.map { [$0 == direction ? preferred : opposite] } ?? [preferred, opposite]
+        for coordinate in coordinates {
             for path in paths {
                 guard let bag = Arrangement.ownerBag(arrangement, path: path) else { return nil }
                 let segments = Arrangement.parseSegs(bag.at(path: "segments"))

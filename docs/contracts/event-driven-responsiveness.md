@@ -33,7 +33,7 @@ unsettled are listed in [convergence and recovery](convergence-and-recovery.md#t
 ## Numerical requirements
 
 These are engineering acceptance requirements, **not measured guarantees for
-version 1.1.0**. The machine-readable budget and timer inventory is
+version 1.2.0**. The machine-readable budget and timer inventory is
 [the responsiveness fixture](../../leylined/Fixtures/responsiveness/inventory.json).
 
 | Path and endpoint | Requirement |

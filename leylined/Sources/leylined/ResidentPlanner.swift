@@ -64,7 +64,7 @@ enum ResidentPlanner {
             arguments: .object(["interaction": priorInteraction ?? state.at(path: "interaction") ?? .null]))
     }
     static func plan(actionID: String, state: JSONValue, world: JSONValue,
-                     arguments: JSONValue = .object([:])) -> ResidentPlan {
+                     arguments: JSONValue = .object([:]), drag: NativeResize? = nil) -> ResidentPlan {
         func refusal(_ reason: String) -> ResidentPlan { refused(reason, state: state) }
         guard world.at(path: "complete")?.boolValue == true else { return refusal("world_incomplete") }
         guard world.at(path: "trusted")?.boolValue == true else { return refusal("ax_untrusted") }
@@ -92,10 +92,20 @@ enum ResidentPlanner {
         // A layout pass or a resize step first drops any floor its application's own
         // windows stand below; the accepted plan commits the lowered floor with its
         // layout. A held move plans against the floors its candidate recorded.
+        let upgrade = reconcile && state.at(path: "minimum_evidence_version") == nil
+            && recordedMinimums.objectValue?.isEmpty == false
         let minimums: JSONValue
-        if reconcile || actionID.hasPrefix("resize.") {
+        if let drag {
+            guard actionID == NativeResize.action, drag.moved, state.at(path: "interaction") == nil,
+                  let row = observedWindows.window(drag.id), row.isLiveEnabledWindow,
+                  row.at(path: "pid") == .int(drag.owner), row.at(path: "window_generation") == .int(drag.generation),
+                  row.at(path: "space_key") == .string(drag.space), world.at(path: "observer_epoch") == drag.epoch
+                else { return refusal("native_resize_context_changed") }
+            minimums = Minsize.winApp(row).map { drag.minimums(recordedMinimums, app: $0) } ?? recordedMinimums
+        } else if reconcile || actionID.hasPrefix("resize.") {
             guard let evidence = eligibleWindows(observedWindows, state: state) else { return refusal("fixed_aspect_store_invalid") }
-            minimums = Minsize.disprovedFloors(store: recordedMinimums, observed: evidence,
+            let current = upgrade ? Minsize.retiringDisplaySizes(recordedMinimums, topology: normalized) : recordedMinimums
+            minimums = Minsize.disprovedFloors(store: current, observed: evidence,
                 tiled: Set(Arrangement.memberWindows(priorArrangement).compactMap { $0.at(path: "window_id")?.intValue }),
                 topo: topology)
         } else { minimums = recordedMinimums }
@@ -163,6 +173,23 @@ enum ResidentPlanner {
             draft: state.objectValue ?? [:])
         if minimums != recordedMinimums { context.draft["minimum_sizes"] = minimums }
 
+        if upgrade || drag != nil { context.draft["minimum_evidence_version"] = .int(2) }
+        if let drag {
+            guard eligible.window(drag.id) != nil,
+                  let layout = drag.layout(context.arrangement, topology: topology) else {
+                return refusal("native_resize_source_unavailable")
+            }
+            // A native gesture owns only its source and the affected neighbors.
+            let old = windowTargets(Arrangement.arrangementTargetsRec(bridge: priorArrangement, topo: topology))
+            let next = windowTargets(Arrangement.arrangementTargetsRec(bridge: layout, topo: topology))
+            var targets: JSONObject = [:]
+            for (id, target) in next.objectValue ?? [:] {
+                if id == String(drag.id) {
+                    if drag.released { targets[id] = target }
+                } else if old.objectValue?[id] != target { targets[id] = target }
+            }
+            return context.accepted(layout, exactTargets: .object(targets))
+        }
         if reconcile { return context.reconcilePlan() }
         if actionID == "window.select" { return context.selectPlan() }
         if actionID == "move.start" || actionID == "resize.start" { return context.startPlan() }
