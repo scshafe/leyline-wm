@@ -111,10 +111,20 @@ wm_doctor_resident_verdicts() {
 
   printf 'ok\tresident owns management capabilities under health schema 2\n'
 
-  local globally_off=false world_complete
+  local globally_off=false world_complete recovery_reason
+  recovery_reason="$(printf '%s' "$core" | jq -r '
+    if .world.resident_status == "Recovery needed" then
+      (.world.resident_unavailable_reason // "unknown") | tostring | gsub("[^a-zA-Z0-9_.:-]"; "_")
+    else "" end')"
   world_complete="$(printf '%s' "$core" | jq -r '
     if .world.observation.world_complete == true then "true" else "false" end')"
-  if printf '%s' "$core" | jq -e '
+  if [[ -n "$recovery_reason" ]]; then
+    case "$recovery_reason" in
+      resident_input_unavailable|input_monitoring*) printf 'fail\tRecovery needed (%s). Check Input Monitoring for the installed Leyline app.\n' "$recovery_reason" ;;
+      ax_untrusted) printf 'fail\tRecovery needed (%s). Grant Accessibility to the installed Leyline app.\n' "$recovery_reason" ;;
+      *) printf 'fail\tRecovery needed (%s). Check the Leyline status menu for details.\n' "$recovery_reason" ;;
+    esac
+  elif printf '%s' "$core" | jq -e '
       .world.management_enabled == false and .world.resident_running == false
     ' >/dev/null 2>&1; then
     globally_off=true
@@ -130,7 +140,9 @@ wm_doctor_resident_verdicts() {
   local seed_ready seed_revision
   seed_ready="$(printf '%s' "$core" | jq -r '.health.world_seed.ready')"
   seed_revision="$(printf '%s' "$core" | jq -r '.health.world_seed.revision // "null"')"
-  if $globally_off; then
+  if [[ -n "$recovery_reason" ]]; then
+    printf 'warn\tworld seed while awaiting recovery: ready=%s\n' "$seed_ready"
+  elif $globally_off; then
     printf 'ok\tworld seed: inactive during global OFF (readiness not claimed)\n'
   elif [[ "$seed_ready" == true && "$seed_revision" != null ]] \
       && (( seed_revision >= 1 )); then
@@ -146,7 +158,9 @@ wm_doctor_resident_verdicts() {
   focus_pid="$(printf '%s' "$core" | jq -r '.health.focus_observer.pid // "null"')"
   focus_generation="$(printf '%s' "$core" | jq -r '.health.focus_observer.generation')"
   focus_reason="$(printf '%s' "$core" | jq -r '.health.focus_observer.degraded_reason // ""')"
-  if $globally_off; then
+  if [[ -n "$recovery_reason" ]]; then
+    printf 'warn\tfocus observer while awaiting recovery: ready=%s\n' "$focus_ready"
+  elif $globally_off; then
     if [[ "$focus_ready" == false && "$focus_window_ready" == false ]]; then
       printf 'ok\tfocus observer: intentionally detached during global OFF\n'
     else
@@ -178,6 +192,12 @@ wm_doctor_resident_verdicts() {
         and ($input.active_action_ids | all(.[]; type == "string" and length > 0))
     ' >/dev/null 2>&1; then
     printf 'fail\tnative input facts missing/malformed — require in-process mode source and tap/claim facts\n'
+  elif [[ -n "$recovery_reason" ]]; then
+    if printf '%s' "$core" | jq -e '.health.resident.input | .accepting_claims == false and .active_action_ids == []' >/dev/null; then
+      printf 'ok\tnative input released while awaiting recovery\n'
+    else
+      printf 'fail\tnative input still active while awaiting recovery\n'
+    fi
   elif $globally_off; then
     if printf '%s' "$core" | jq -e '
         .health.resident.input as $input
@@ -215,7 +235,9 @@ wm_doctor_resident_verdicts() {
   projection_degraded="$(printf '%s' "$core" | jq -r '.health.projection.degraded')"
   projection_reason="$(printf '%s' "$core" | jq -r '.health.projection.degraded_reason // ""')"
   projection_revision="$(printf '%s' "$core" | jq -r '.health.projection.last_rendered_revision // "null"')"
-    if $globally_off; then
+    if [[ -n "$recovery_reason" ]]; then
+      printf 'warn\tborder projection while awaiting recovery: mounted=%s\n' "$projection_mounted"
+    elif $globally_off; then
       if [[ "$projection_mounted" == false && "$projection_revision" == null && "$projection_degraded" == false ]]; then
         printf 'ok\tleylined border projection: intentionally unmounted during global OFF\n'
       else

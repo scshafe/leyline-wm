@@ -94,6 +94,15 @@ esac
         jobs=json.loads((REPO/"tests/native-cli/fixtures/jobs.json").read_text());jobs["unknown"]={"registered":True,"pid":8888}
         path=self.directory/"jobs.json";path.write_text(json.dumps(jobs))
         self.assertNotEqual(self.run_cli("doctor",LEYLINE_DOCTOR_JOBS_FILE=str(path)).returncode,0)
+    def test_permission_failure_is_distinct_from_an_operator_stop(self):
+        status=json.loads((REPO/"tests/native-cli/fixtures/status.json").read_text())
+        status["world"].update(management_enabled=False,resident_running=False,desired_running=True,
+          resident_status="Recovery needed",resident_unavailable_reason="resident_input_unavailable")
+        path=self.directory/"permission.json";path.write_text(json.dumps(status))
+        result=self.run_cli("doctor",NATIVE_STATUS=str(path))
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn("Input Monitoring",result.stderr)
+        self.assertNotIn("global OFF",result.stdout+result.stderr)
     def test_globally_off_health_requires_released_capabilities(self):
         status=json.loads((REPO/"tests/native-cli/fixtures/status.json").read_text())
         status["world"].update(management_enabled=False,resident_running=False)

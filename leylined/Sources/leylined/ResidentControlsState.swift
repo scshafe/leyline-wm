@@ -85,15 +85,23 @@ struct ResidentControlsState: Sendable {
         globallyRunning = object["resident_running"]?.boolValue ?? globallyRunning
         desiredRunning = object["desired_running"]?.boolValue
         observedWindows = Self.windowEntries(world: world)
-        setAsideWindows = (world.at(path: "windows")?.arrayValue ?? [])
-            .filter { $0.at(path: "set_aside")?.stringValue != nil && $0.at(path: "destroyed")?.boolValue != true }
-            .sorted { ($0.at(path: "window_id")?.intValue ?? 0) < ($1.at(path: "window_id")?.intValue ?? 0) }
-            .map { Self.windowLabel($0) }
-            // Windows a full read is finishing without have no row; the observation names them.
-            + (world.at(path: "observation.unreadable_windows")?.arrayValue ?? []).map {
-                let app = $0.at(path: "app")?.stringValue ?? ""
-                return (app.isEmpty ? "Window \($0.at(path: "window_id")?.intValue ?? 0)" : app) + " (not readable)"
-            }
+        let windows = world.at(path: "windows")?.arrayValue ?? []
+        let refused = windows.filter { row in
+            row.at(path: "set_aside")?.stringValue != nil && row.at(path: "destroyed")?.boolValue != true
+        }
+        let ordered = refused.sorted { left, right in
+            let leftID = left.at(path: "window_id")?.intValue ?? 0
+            let rightID = right.at(path: "window_id")?.intValue ?? 0
+            return leftID < rightID
+        }
+        setAsideWindows = ordered.map(Self.windowLabel)
+        // Unreadable windows have no row. The observer supplies their labels.
+        for entry in world.at(path: "observation.unreadable_windows")?.arrayValue ?? [] {
+            let app = entry.at(path: "app")?.stringValue ?? ""
+            let id = entry.at(path: "window_id")?.intValue ?? 0
+            let label = app.isEmpty ? "Window \(id)" : app
+            setAsideWindows.append(label + " (not readable)")
+        }
         currentWindows = observedWindows.filter { $0.target == currentTarget }
         let result = object["last_result"]
         let fault = ["failed", "refused"].contains(result?.at(path: "status")?.stringValue ?? "")
