@@ -3023,9 +3023,15 @@ private func runStartupRevisionContentionScenarios(fixture: JSONValue, test: ino
             }
             if condition == "Space" { changed["space_contexts"] = .array([]) }
             let retired = condition == "lifecycle" ? scene.requiredUInt64("retired_generation") : generation
-            test.check(!canReplan(.object(changed), trusted: condition != "untrusted", currentGeneration: retired,
-                attempt: condition == "repeat" ? CoreRuntimeServices.startupReconciliationRetryLimit : 0),
-                "startup-contention/\(condition)-cannot-retry-old-scope")
+            let replans = canReplan(.object(changed), trusted: condition != "untrusted", currentGeneration: retired,
+                attempt: condition == "repeat" ? CoreRuntimeServices.startupReconciliationRetryLimit : 0)
+            // A changed lifetime or Space is a new world, not lost authority: the
+            // fresh plan takes its own baseline and is verified against it.
+            if ["lifetime", "Space"].contains(condition) {
+                test.check(replans, "startup-contention/\(condition)-change-replans-on-a-fresh-baseline")
+            } else {
+                test.check(!replans, "startup-contention/\(condition)-cannot-retry")
+            }
         }
         let secondID = scene.requiredString("second_request"), fresh = ResidentCommandsStartupResult()
         gate.permit.signal()
@@ -3117,10 +3123,19 @@ private func runStartupDesktopSpaceAwaitScenarios(test: inout SelfTest) {
         "startup-wait/world-completed-during-the-start-admits-a-bounded-fresh-plan")
     var moved = completed; moved["topology_revision"] = .int(9)
     test.check(!replans("world_incomplete", baseline: partial, current: partial)
-        && !replans("space_identity_unavailable", baseline: partial, current: completed)
-        && !replans("world_incomplete", baseline: completed, current: moved)
-        && replans("world_incomplete", baseline: completed, current: completed),
-        "startup-wait/still-incomplete-world-foreign-reason-and-changed-ready-scope-admit-no-fresh-plan")
+        && !replans("space_identity_unavailable", baseline: partial, current: completed),
+        "startup-wait/still-incomplete-world-and-foreign-reason-admit-no-fresh-plan")
+    // Live 2026-12-07: an app activated half a second into the startup frames and
+    // changed the window set; the startup must re-plan, not park "Recovery needed".
+    var opened = completed
+    opened["windows"] = .array((completed["windows"]?.arrayValue ?? []) + [.object(["window_id": .int(126), "pid": .int(671),
+        "eligible": .bool(true), "space_visible": .bool(true)])])
+    test.check(replans("world_incomplete", baseline: completed, current: moved)
+        && replans("invalidated_app_activated", baseline: completed, current: opened)
+        && replans("world_incomplete", baseline: completed, current: completed)
+        && !replans("invalidated_app_activated", baseline: completed, current: opened,
+            attempt: CoreRuntimeServices.startupReconciliationRetryLimit),
+        "startup-wait/changed-ready-scope-admits-a-bounded-fresh-plan")
 }
 
 /// A Space switch publishes `space_changed` (which wakes the startup seed gate)
@@ -3181,9 +3196,9 @@ private func runStartupAdmissionContentionScenarios(fixture: JSONValue, test: in
         test.check(!canReplan(.object(quit), attempt: CoreRuntimeServices.startupReconciliationRetryLimit),
             "startup-admission/app-quit-replan-shares-the-bounded-retry-limit")
         var moved = current.objectValue ?? [:]; moved["topology_revision"] = .int((current.at(path: "topology_revision")?.intValue ?? 0) + 1)
-        test.check(!CoreRuntimeServices.startupReconciliationCanReplan(.object(quit), baseline: baseline.world, current: .object(moved),
+        test.check(CoreRuntimeServices.startupReconciliationCanReplan(.object(quit), baseline: baseline.world, current: .object(moved),
             trusted: true, generation: generation, currentGeneration: generation, attempt: 0),
-            "startup-admission/app-quit-that-changed-the-startup-scope-is-not-contention")
+            "startup-admission/app-quit-that-changed-the-startup-scope-replans-on-a-fresh-baseline")
         for reason in ["invalidated_cancel", "invalidated_resident_start_failed", "invalidated_global_stop"] {
             var stop = cancelled; stop["reason"] = .string(reason)
             test.check(!canReplan(.object(stop)), "startup-admission/\(reason)-is-not-startup-contention")

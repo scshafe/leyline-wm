@@ -1,5 +1,17 @@
 # Release notes
 
+## 1.0.10
+
+Changes since 1.0.9:
+
+- Fixed: switching to another app while Leyline was starting could stop it at
+  "Recovery needed" with shortcuts off. Leyline already planned again when an
+  app activated or quit during startup, but not when that also opened or closed
+  a window. It now plans again on the current windows, at most three times.
+- Added: each window resize or move that an application takes longer than 100 ms
+  to answer is now recorded in `ley resident trace` (`ax_write_timed_out`), with
+  whether the application answered.
+
 ## 1.0.9
 
 Changes since 1.0.8:

@@ -385,12 +385,30 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 var positionIssued = false
                 // After -25204, poll for the application's late answer. True (with
                 // `current` holding the answering readback) when the written attribute moved.
-                func answeredLate(_ attribute: ResidentLateFrameWrite.Attribute, before: Frame) -> Bool {
-                    guard let observed = ResidentLateFrameWrite.awaitAnswer(attribute, before: before,
+                func answeredLate(_ attribute: ResidentLateFrameWrite.Attribute, before: Frame, issued: UInt64) -> Bool {
+                    let waitStart = DispatchTime.now().uptimeNanoseconds
+                    var reads = 0, failedReads = 0
+                    let observed = ResidentLateFrameWrite.awaitAnswer(attribute, before: before,
                         frame: { (readback: Readback) in readback.observation.frame },
                         authorized: { authorizedGeneration(launch) != nil },
-                        read: { if case .success(let readback) = read(launch, windowID: windowID) { readback } else { nil } })
-                    else { return false }
+                        read: {
+                            reads += 1
+                            if case .success(let readback) = read(launch, windowID: windowID) { return readback }
+                            failedReads += 1; return nil
+                        })
+                    let outcome = observed != nil ? "answered" : authorizedGeneration(launch) == nil ? "authority_lost" : "unanswered"
+                    let ended = DispatchTime.now().uptimeNanoseconds
+                    // Every timed-out frame write is visible, answered or not.
+                    ResidentPerformanceTrace.shared.record("ax_write_timed_out", fields: [
+                        "request_id": .string(request.requestID), "window_id": .string(id),
+                        "operation": .string(attribute == .size ? "set_size" : "set_position"),
+                        "error": .int(Int64(AXError.cannotComplete.rawValue)), "outcome": .string(outcome),
+                        "setter_ns": .int(Int64(clamping: waitStart &- issued)), "wait_ns": .int(Int64(clamping: ended &- waitStart)),
+                        "reads": .int(Int64(reads)), "failed_reads": .int(Int64(failedReads)),
+                        "before_frame": before.json, "target_frame": target.json,
+                        "observed_frame": observed.map { $0.observation.frame.json } ?? .null,
+                        "boundary": .string("late_answer_readback")], timestamp: ended)
+                    guard let observed else { return false }
                     current = observed
                     return true
                 }
@@ -405,7 +423,7 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                     if error == .success {
                         recordAXWrite(launch, windowID: id, operation: "set_position", timestamp: issueStamp)
                     } else {
-                        guard error == .cannotComplete, answeredLate(.position, before: positionBefore) else {
+                        guard error == .cannotComplete, answeredLate(.position, before: positionBefore, issued: issueStamp) else {
                             return "ax_position_issue_failed:\(error.rawValue):window=\(id)"
                         }
                         recordAXWrite(launch, windowID: id, operation: "set_position", timestamp: issueStamp,
@@ -431,7 +449,7 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                     if sizeError == .success {
                         recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp)
                     } else {
-                        guard sizeError == .cannotComplete, answeredLate(.size, before: sizeBefore) else {
+                        guard sizeError == .cannotComplete, answeredLate(.size, before: sizeBefore, issued: issueStamp) else {
                             return "ax_size_issue_failed:\(sizeError.rawValue):window=\(id)"
                         }
                         recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp,

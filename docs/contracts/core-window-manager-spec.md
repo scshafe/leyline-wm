@@ -1,6 +1,6 @@
 # Core window-manager contract
 
-Leyline 1.0.9 manages eligible tiled windows, borders, move previews and controls
+Leyline 1.0.10 manages eligible tiled windows, borders, move previews and controls
 in one native `leylined` resident. On-demand CLI clients and the independent
 Finder Recovery app do not own layout authority.
 
@@ -111,7 +111,11 @@ Partial effects retain their actual outcome and committed checkpoint. An
 event-driven layout pass that lost a commit race, was fenced between planning and
 issue, or committed its layout and then failed to land it, is planned again against
 the newer world, at most three times;
-a minimum or fixed-aspect shortfall keeps its own single replan.
+a minimum or fixed-aspect shortfall keeps its own single replan. The startup layout
+pass follows the same bound: contention that cancels it (an app activating or
+quitting, a Space switch) plans again on a fresh baseline even when that contention
+changed the visible windows, and readiness is verified against the world the
+fresh plan saw.
 
 Public results are `accepted`, `noop`, `refused` or `failed`. Refusal makes no
 mutation. Failure identifies genuine unlanded effects rather than pretending to
@@ -148,7 +152,8 @@ setter, verified readback, renderer submission and physically visible change
 separate. A frame setter that returns `-25204` (the AX messaging timeout) is
 issued only if a readback within 300 ms shows the written size or origin moved;
 a readback that also times out keeps the wait going until then. Otherwise it
-fails as before. Readback does not certify a visible frame; test fixtures do not certify
+fails as before. Each timed-out setter records an `ax_write_timed_out` trace event
+with its outcome, wait and readback counts. Readback does not certify a visible frame; test fixtures do not certify
 physical input or live recovery timing. See [model/layout correspondence](../model-layout-correspondence.md)
 and [responsiveness requirements](event-driven-responsiveness.md).
 

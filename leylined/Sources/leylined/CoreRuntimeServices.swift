@@ -455,7 +455,8 @@ final class CoreRuntimeServices: @unchecked Sendable {
     /// (a) bumps the revision, (b) bumps admission through the observer
     /// generation, or (c) cancels the startup frame effect already issued
     /// (`invalidated_<event>`, status failed).
-    /// Identity/Space changes are excluded by the scope check, not by reason.
+    /// A changed window set or Space re-plans on a fresh baseline; the retry
+    /// limit bounds churn.
     /// `world_incomplete` joins them for a lifecycle Start, which plans against
     /// whatever world the feed has: the plan can be refused a moment before the
     /// sweep that completes the world commits, and replanning needs a ready world.
@@ -468,11 +469,15 @@ final class CoreRuntimeServices: @unchecked Sendable {
     static let startupReconciliationRetryLimit = ResidentActionController.reconciliationRetryLimit
 
     /// A bounded fresh plan may resolve harmless revision/admission/invalidation
-    /// contention. The refused/cancelled intent stays aborted; changed
-    /// identities/Spaces or lifecycle authority cannot be retried under the old
-    /// startup scope. A baseline that was not ready had no scope to preserve: its
-    /// plan was refused for the world it saw, and the sweep that has since made
-    /// the world ready is the first one a plan can be held to.
+    /// contention. The refused/cancelled intent stays aborted, and lifecycle
+    /// authority (generation, trust, OFF intent) is never retried. The fresh plan
+    /// is never held to the old scope: each attempt takes its own baseline, and
+    /// readiness is verified against the world that plan saw. So a contention
+    /// that also changed the window set or Space (an app activated or quit with
+    /// its windows, a Space switch) re-plans instead of parking "Recovery needed".
+    /// Live 2026-12-07: an app activated half a second into the startup frames,
+    /// cancelled them with a changed window set, and the old same-scope rule parked.
+    /// `baseline` stays for callers' and diagnostics' symmetry.
     static func startupReconciliationCanReplan(_ result: JSONValue, baseline: JSONValue, current: JSONValue,
                                                trusted: Bool, generation: UInt64, currentGeneration: UInt64,
                                                attempt: Int) -> Bool {
@@ -484,8 +489,6 @@ final class CoreRuntimeServices: @unchecked Sendable {
             && result.at(path: "origin") == .string("internal_reconcile")
             && worldReady(current)
             && current.at(path: "desired_running")?.boolValue != false
-            && (!worldReady(baseline)
-                || ResidentActionController.reconciliationScope(baseline) == ResidentActionController.reconciliationScope(current))
     }
 
     /// A display whose current Space the baseline has not identified yet (a native
@@ -939,7 +942,9 @@ final class CoreRuntimeServices: @unchecked Sendable {
                     ResidentPerformanceTrace.shared.record("startup_reconcile_replan", fields: [
                         "prior_request_id": .string(requestID), "attempt": .int(Int64(contentionAttempt + 1)),
                         "revision": .int(Int64(clamping: beforeInput.revision)),
-                        "reason": result.at(path: "reason") ?? .null])
+                        "reason": result.at(path: "reason") ?? .null,
+                        "scope_changed": .bool(ResidentActionController.reconciliationScope(baseline.world)
+                            != ResidentActionController.reconciliationScope(beforeInput.world))])
                     reconcileBaseline(generation: generation, completion: completion, startup: startup,
                         contentionAttempt: contentionAttempt + 1)
                     return
