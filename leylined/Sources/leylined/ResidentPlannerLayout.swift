@@ -586,4 +586,40 @@ extension ResidentPlanner {
         }
         return result
     }
+
+    /// The arrangement re-bridged with the known minimum on one size axis ("w" or "h")
+    /// forgotten for every member `forgets` names.
+    static func forgettingMinimums(_ arrangement: JSONValue, topology: JSONValue, axis: String,
+                                   where forgets: (Int64) -> Bool) -> JSONValue {
+        let strip: (inout JSONObject) -> Void = { record in
+            guard let id = record["window_id"]?.intValue, forgets(id),
+                  var minimum = record["min_size"]?.objectValue, minimum[axis] != nil else { return }
+            minimum.removeValue(forKey: axis); record["min_size"] = .object(minimum)
+        }
+        return Arrangement.bridgeArrangementNative(
+            store: Arrangement.mapBindingTree(arrangement, binding: strip, member: strip), topo: topology)
+    }
+
+    /// The windows whose known minimum size holds this window's divider where it is.
+    /// A window is named when its minimum alone stops the smallest step; when only
+    /// several together do, each one the step needs forgotten is named. Empty when
+    /// the line is free, or the layout's structure stops it instead.
+    static func resizeBlockers(arrangement: JSONValue, topology: JSONValue, sourceID: Int64,
+                               direction: NavDirection) -> [Int64] {
+        let axis = direction == .east || direction == .west ? "w" : "h"
+        var floored: Set<Int64> = []
+        let collect: (inout JSONObject) -> Void = { record in
+            if let id = record["window_id"]?.intValue, record["min_size"]?.objectValue?[axis]?.numberValue != nil { floored.insert(id) }
+        }
+        _ = Arrangement.mapBindingTree(arrangement, binding: collect, member: collect)
+        func moves(forgetting forgets: (Int64) -> Bool) -> Bool {
+            let candidate = forgettingMinimums(arrangement, topology: topology, axis: axis, where: forgets)
+            return resize(arrangement: candidate, topology: topology, sourceID: sourceID, direction: direction, step: 1)
+                .map { $0 != candidate } ?? false
+        }
+        guard !floored.isEmpty, !moves(forgetting: { _ in false }), moves(forgetting: { _ in true }) else { return [] }
+        let alone = floored.filter { id in !moves(forgetting: { $0 != id }) }
+        if !alone.isEmpty { return alone.sorted() }
+        return floored.filter { id in moves(forgetting: { $0 == id }) }.sorted()
+    }
 }

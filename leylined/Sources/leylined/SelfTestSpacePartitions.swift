@@ -135,6 +135,26 @@ func runSpacePartitionsSelfTest() -> Int32 {
             && fixture.partition(state, "A1") == manualA1 && fixture.partition(state, "B1") == manualB1,
             "space-partitions/A-ON-B-OFF-independent-focused-\(focus)")
     }
+    // Display B shows a native full-screen Space: an exact context (its activation
+    // even says ON) that tiles nothing. A keeps tiling; B's desktop partition is dormant.
+    _ = reconcile(fixture.world())
+    var fullScreen = fixture.world(focus: 11).objectValue!
+    var fullScreenContexts = fullScreen["space_contexts"]!.arrayValue!
+    let sideIndex = fullScreenContexts.firstIndex { $0.at(path: "space_uuid") == fixture.space("B1").at(path: "space_uuid") }!
+    var side = fullScreenContexts[sideIndex].objectValue!
+    side["space_uuid"] = .string("fixture-full-screen"); side["space_key"] = .string("space:fixture-full-screen")
+    side["space_kind"] = .string(ResidentSpaceKind.nonDesktop); side["space_enabled"] = .bool(true)
+    fullScreenContexts[sideIndex] = .object(side); fullScreen["space_contexts"] = .array(fullScreenContexts)
+    fullScreen["windows"] = .array(fullScreen["windows"]!.arrayValue!.filter { $0.at(path: "display_id") != side["display_id"] })
+    let sitsOut = reconcile(.object(fullScreen))
+    test.check((sitsOut.status == .accepted || sitsOut.status == .noop) && spacePartitionsIds(state) == [11, 12]
+        && fixture.partition(state, "A1") == manualA1 && fixture.partition(state, "B1") == manualB1
+        && state.at(path: "space_partitions.visible")?.objectValue?[String(side["display_id"]!.intValue!)]?
+            .at(path: "space_enabled") == .bool(false),
+        "space-partitions/full-screen-display-sits-out-while-the-other-display-tiles")
+    let back = reconcile(fixture.world())
+    test.check(back.status == .accepted && spacePartitionsIds(state) == [11, 12, 31, 32]
+        && fixture.partition(state, "B1") == manualB1, "space-partitions/leaving-full-screen-restores-the-dormant-partition")
     _ = reconcile(fixture.world())
     for focus: Int64 in [31, 11] {
         let off = reconcile(fixture.world(enabled: ["A1": false], focus: focus))

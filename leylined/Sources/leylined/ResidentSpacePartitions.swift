@@ -1,6 +1,17 @@
 import Foundation
 import LeylineModel
 
+/// The kind of a display's current Space. Only a desktop Space is tiled; a native
+/// full-screen (or other non-desktop) Space is a known place whose display sits out.
+enum ResidentSpaceKind {
+    static let nonDesktop = "non_desktop"
+    static func isNonDesktop(_ context: JSONValue?) -> Bool {
+        context?.at(path: "space_kind")?.stringValue == nonDesktop
+    }
+    /// Per-Space activation never enables a non-desktop context.
+    static func enabled(_ context: JSONValue, activation: Bool) -> Bool { activation && !isNonDesktop(context) }
+}
+
 /// @canonical resident_space_partition_cache -- dormant actual OS Spaces remain in the model checkpoint.
 /// This is a routing/cache lens over Arrangement; ResidentPlanner remains the sole geometry author.
 /// Missing identities, duplicate membership and unsupported shapes return explicit refusals.
@@ -89,7 +100,10 @@ enum ResidentSpacePartitions {
                   let enabled = raw.at(path: "space_enabled")?.boolValue else {
                 return refused("space_identity_unavailable")
             }
-            contexts.append(Context(displayID: display, uuid: uuid, spaceKey: key, enabled: enabled))
+            // A full-screen display is an exact context that is never enabled: like an
+            // OFF Space, its saved desktop partition stays dormant and untouched.
+            contexts.append(Context(displayID: display, uuid: uuid, spaceKey: key,
+                                    enabled: enabled && !ResidentSpaceKind.isNonDesktop(raw)))
         }
         guard !contexts.isEmpty, Set(contexts.map(\.displayID)).count == contexts.count,
               Set(contexts.map(\.displayID)) == liveDisplays else { return refused("space_contexts_ambiguous_or_incomplete") }

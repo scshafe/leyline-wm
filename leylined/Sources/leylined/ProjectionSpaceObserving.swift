@@ -12,6 +12,72 @@ struct ProjectionSpaceContext: Equatable, Sendable {
     let key: String
     let displayId: String
     let visible: Bool
+    /// False for a display whose current Space is native full-screen (or another
+    /// non-desktop Space). Its identity is exact, but nothing on it is tiled.
+    var desktop: Bool = true
+}
+
+/// The Space namespace one SkyLight `SLSCopyManagedDisplaySpaces` read establishes.
+/// Desktop (type 0) Spaces carry window membership. Native full-screen and other
+/// non-desktop Spaces are recorded only so a display showing one has an exact
+/// current context; no window is ever assigned to them.
+struct ProjectionSpaceBaseline: Equatable, Sendable {
+    struct Space: Equatable, Sendable { let key: String; let displayId: String }
+    var desktop: [UInt64: Space] = [:]
+    var nonDesktop: [UInt64: Space] = [:]
+
+    static func parse(_ rows: [[String: Any]]) -> Result<ProjectionSpaceBaseline, ProjectionObservationFailure> {
+        guard !rows.isEmpty else { return .failure(.init(code: "independent_space_observation_unavailable")) }
+        var next = ProjectionSpaceBaseline()
+        for row in rows {
+            guard let display = row["Display Identifier"] as? String, !display.isEmpty,
+                  let current = row["Current Space"] as? [String: Any],
+                  (current["ManagedSpaceID"] as? NSNumber ?? current["id64"] as? NSNumber)?.uint64Value != nil,
+                  let entries = row["Spaces"] as? [[String: Any]], !entries.isEmpty else {
+                return .failure(.init(code: "independent_display_space_incomplete"))
+            }
+            for entry in entries {
+                guard let type = entry["type"] as? Int else { return .failure(.init(code: "independent_space_type_unknown")) }
+                let id = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value ?? 0
+                let uuid = entry["uuid"] as? String ?? ""
+                if type != 0 {
+                    // Outside the desktop eligibility contract: an unidentified one stays
+                    // unknown, so a display showing it keeps failing closed.
+                    guard id > 0, !uuid.isEmpty else { continue }
+                    guard next.desktop[id] == nil, next.nonDesktop[id] == nil else {
+                        return .failure(.init(code: "independent_space_identity_ambiguous"))
+                    }
+                    next.nonDesktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
+                    continue
+                }
+                guard id > 0, !uuid.isEmpty else { return .failure(.init(code: "independent_space_identity_incomplete")) }
+                guard next.desktop[id] == nil, next.nonDesktop[id] == nil else {
+                    return .failure(.init(code: "independent_space_identity_ambiguous"))
+                }
+                next.desktop[id] = Space(key: "space:uuid:\(uuid)", displayId: display)
+            }
+        }
+        return .success(next)
+    }
+
+    /// Every display that has a desktop Space: the displays a context is required for.
+    var displays: [String] { Set(desktop.values.map(\.displayId)).sorted() }
+
+    /// The exact current context of one display. A non-desktop current Space is a
+    /// known place with nothing to tile, not an unknown one; a Space this baseline
+    /// never saw still fails until the next rebaseline.
+    func currentContext(display: String, currentSpaceID: UInt64) -> Result<ProjectionSpaceContext, ProjectionObservationFailure> {
+        guard desktop.values.contains(where: { $0.displayId == display }) else {
+            return .failure(.init(code: "independent_current_display_target_ambiguous"))
+        }
+        if let space = desktop[currentSpaceID], space.displayId == display {
+            return .success(.init(key: space.key, displayId: display, visible: true))
+        }
+        if let space = nonDesktop[currentSpaceID], space.displayId == display {
+            return .success(.init(key: space.key, displayId: display, visible: true, desktop: false))
+        }
+        return .failure(.init(code: "independent_current_display_space_unavailable"))
+    }
 }
 
 typealias ProjectionAuditGuard = @Sendable () -> ProjectionObservationFailure?
@@ -75,7 +141,6 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
     private typealias CopyQueryIterator = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
     private typealias AdvanceIterator = @convention(c) (CFTypeRef) -> Bool
     private typealias IteratorWindowID = @convention(c) (CFTypeRef) -> UInt32
-    private struct Space: Sendable { let key: String; let displayId: String; let visible: Bool }
     private let handle: UnsafeMutableRawPointer?
     private let connection: MainConnection?
     private let displays: CopyDisplaySpaces?
@@ -87,7 +152,8 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
     private let advanceIterator: AdvanceIterator?
     private let iteratorWindowID: IteratorWindowID?
     private let iteratorParentID: IteratorWindowID?
-    private var spaces: [UInt64: Space] = [:]
+    private var baseline = ProjectionSpaceBaseline()
+    private var spaces: [UInt64: ProjectionSpaceBaseline.Space] { baseline.desktop }
     private var baselineFailure: ProjectionObservationFailure? = .init(code: "space_not_baselined")
 
     init() {
@@ -135,45 +201,22 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
     }
 
     func rebaseline() -> Result<Void, ProjectionObservationFailure> {
-        spaces.removeAll()
+        baseline = ProjectionSpaceBaseline()
         guard let connection, let displays, windows != nil, windowDisplay != nil, currentSpace != nil,
               let raw = displays(connection())?.takeRetainedValue(),
               let rows = raw as? [[String: Any]], !rows.isEmpty else {
             baselineFailure = .init(code: "independent_space_observation_unavailable")
             return .failure(baselineFailure!)
         }
-        var next: [UInt64: Space] = [:]
-        for row in rows {
-            guard let display = row["Display Identifier"] as? String, !display.isEmpty,
-                  let current = row["Current Space"] as? [String: Any],
-                  let currentId = (current["ManagedSpaceID"] as? NSNumber ?? current["id64"] as? NSNumber)?.uint64Value,
-                  let entries = row["Spaces"] as? [[String: Any]], !entries.isEmpty else {
-                baselineFailure = .init(code: "independent_display_space_incomplete")
-                return .failure(baselineFailure!)
-            }
-            for entry in entries {
-                guard let type = entry["type"] as? Int else {
-                    baselineFailure = .init(code: "independent_space_type_unknown")
-                    return .failure(baselineFailure!)
-                }
-                if type != 0 { continue }
-                guard let id = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value,
-                      id > 0, let uuid = entry["uuid"] as? String, !uuid.isEmpty else {
-                    baselineFailure = .init(code: "independent_space_identity_incomplete")
-                    return .failure(baselineFailure!)
-                }
-                // Native fullscreen and tiled system Spaces are outside the
-                // desktop eligibility contract; no active desktop is invented.
-                guard next[id] == nil else {
-                    baselineFailure = .init(code: "independent_space_identity_ambiguous")
-                    return .failure(baselineFailure!)
-                }
-                next[id] = Space(key: "space:uuid:\(uuid)", displayId: display, visible: id == currentId)
-            }
+        switch ProjectionSpaceBaseline.parse(rows) {
+        case .failure(let failure):
+            baselineFailure = failure
+            return .failure(failure)
+        case .success(let next):
+            baseline = next
+            baselineFailure = nil
+            return .success(())
         }
-        spaces = next
-        baselineFailure = nil
-        return .success(())
     }
 
     func context(windowId: Int64) -> Result<ProjectionSpaceContext, ProjectionObservationFailure> {
@@ -252,24 +295,15 @@ final class IndependentProjectionSpaceObserver: ProjectionSpaceObserving, @unche
     }
 
     /// The only no-window Space target is an exact OS display UUID.
-    private func currentSpaceContext(displayUUID display: String)
-        -> Result<ProjectionSpaceContext, ProjectionObservationFailure> {
-        if let baselineFailure { return .failure(baselineFailure) }
-        guard spaces.values.contains(where: { $0.displayId == display }) else {
-            return .failure(.init(code: "independent_current_display_target_ambiguous"))
-        }
-        guard let connection, let currentSpace,
-              let space = spaces[currentSpace(connection(), display as CFString)] else {
-            return .failure(.init(code: "independent_current_display_space_unavailable"))
-        }
-        return .success(.init(key: space.key, displayId: display, visible: true))
-    }
-
     func currentContexts() -> Result<[ProjectionSpaceContext], ProjectionObservationFailure> {
         if let baselineFailure { return .failure(baselineFailure) }
+        guard let connection, let currentSpace else {
+            return .failure(.init(code: "independent_current_display_space_unavailable"))
+        }
+        let cid = connection()
         var contexts: [ProjectionSpaceContext] = []
-        for display in Set(spaces.values.map(\.displayId)).sorted() {
-            switch currentSpaceContext(displayUUID: display) {
+        for display in baseline.displays {
+            switch baseline.currentContext(display: display, currentSpaceID: currentSpace(cid, display as CFString)) {
             case .success(let context): contexts.append(context)
             case .failure(let failure): return .failure(failure)
             }

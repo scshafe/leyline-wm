@@ -1006,9 +1006,12 @@ final class TargetedProjectionSnapshot: @unchecked Sendable {
         var contexts: [JSONValue] = []
         var activeContext: JSONValue = .null
         if sessionAvailable(), sessionGeneration() == session, trusted(), case .success(let current) = spaces.currentContexts() {
+            // A display showing a native full-screen Space keeps an exact context that
+            // tiles nothing; the other displays plan independently of it.
             contexts = current.map { context in
                 .object(["space_key": .string(context.key), "display_id": .string(context.displayId),
-                         "space_enabled": .bool(spaceEnabled(context.key)), "space_visible": .bool(context.visible),
+                         "space_kind": .string(context.desktop ? "desktop" : ResidentSpaceKind.nonDesktop),
+                         "space_enabled": .bool(context.desktop && spaceEnabled(context.key)), "space_visible": .bool(context.visible),
                          "space_identity_available": .bool(true),
                          "space_identity_source": .string("window_server_space_uuid")])
             }

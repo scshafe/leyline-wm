@@ -157,6 +157,29 @@ func runMinimumLearningScenarios(test: inout SelfTest) {
                             .object(["app": .object(["h": .int(-1)])]), .object(["app": .object(["x": .int(2)])])] {
         test.check(!Minsize.validStore(value), "minimum/malformed-durable-table-is-not-empty-success")
     }
+    // A floor above every size its application's windows stand at is disproved.
+    func seen(_ id: Int64, _ app: String, _ w: Double?, _ h: Double = 500) -> JSONValue {
+        var window: JSONObject = ["window_id": .int(id), "app": .string(app)]
+        if let w { window["frame"] = Frame(x: 0, y: 0, w: w, h: h).json }
+        return .object(window)
+    }
+    let stale = stored(#"{"mail":{"w":914,"h":300},"other":{"w":400}}"#)
+    test.check(Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 700), seen(2, "other", 800)], tiled: [1, 2], topo: topology)
+            == stored(#"{"mail":{"w":700,"h":300},"other":{"w":400}}"#),
+        "minimum/a-tiled-window-standing-below-its-floor-lowers-that-axis-to-its-size")
+    test.check(Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 700), seen(3, "mail", 914)], tiled: [1, 3], topo: topology) == stale
+            && Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 700), seen(3, "mail", 760)], tiled: [1], topo: topology)
+                == stored(#"{"mail":{"w":760,"h":300},"other":{"w":400}}"#),
+        "minimum/a-floor-drops-only-to-the-largest-size-among-the-applications-windows")
+    test.check(Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 700)], tiled: [], topo: topology) == stale
+            && Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 700), seen(3, "mail", nil)], tiled: [1], topo: topology) == stale,
+        "minimum/a-newcomer-or-an-unframed-window-disproves-no-floor")
+    test.check(Minsize.disprovedFloors(store: stale, observed: [seen(1, "mail", 911), seen(2, "other", 1200)], tiled: [1, 2], topo: topology) == stale,
+        "minimum/a-size-within-hysteresis-of-its-floor-or-above-it-changes-nothing")
+    let overCap = stored(#"{"mail":{"w":50000,"h":300}}"#)
+    test.check(Minsize.disprovedFloors(store: overCap, observed: [seen(1, "mail", 700, 200)], tiled: [1], topo: topology)
+            == stored(#"{"mail":{"w":50000,"h":200}}"#),
+        "minimum/a-floor-past-the-display-cap-binds-nothing-and-is-not-turned-into-a-live-one")
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("minimum-proof-" + UUID().uuidString)
     do {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

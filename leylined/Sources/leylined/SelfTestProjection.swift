@@ -86,6 +86,37 @@ func runProjectionSelfTest(sampleDirectory: String? = nil) -> Int32 {
     check("resize mode overrides tiled → resizing",
           BorderProjection.plan(world: focusWorld(1, 0, 0, 10, 10, mode: "resize", tiled: true))
             .rings.first?.role == .resizing)
+    // ── a blocked resize nudge shades the windows whose minimum stopped it ──
+    func blockedWorld(marker: JSONValue?, mode: String = "resize", blockerSpace: String = "space:fixture-A") -> JSONValue {
+        var world = focusWorld(1, 0, 0, 400, 300, mode: mode, tiled: true).objectValue ?? [:]
+        world["model_state"] = .object(["interaction": .object(["mode": .string(mode), "source_window_id": .int(1)])])
+        world["windows"] = .array([.object(["window_id": .int(2), "eligible": .bool(true), "space_enabled": .bool(true),
+            "space_visible": .bool(true), "space_key": .string(blockerSpace),
+            "frame": .object(["x": .double(400), "y": .double(0), "w": .double(300), "h": .double(300)])])])
+        if let marker { world["resize_blocked"] = marker }
+        return .object(world)
+    }
+    let blockedMarker = JSONValue.object(["source_window_id": .int(1), "window_ids": .array([.int(2), .int(9)]), "axis": .string("w")])
+    let blockedPlan = BorderProjection.plan(world: blockedWorld(marker: blockedMarker))
+    check("blocked resize shades only the live named window over its observed frame",
+          blockedPlan.blockedShades == [BorderBlockedShade(windowId: 2, frame: Frame(x: 400, y: 0, w: 300, h: 300), axis: "w")]
+            && blockedPlan.blockedShades.first?.label == "MIN WIDTH"
+            && blockedPlan.rings.map(\.role) == [.resizing])
+    if let sampleDirectory, let shade = blockedPlan.blockedShades.first {
+        let destination = URL(fileURLWithPath: sampleDirectory, isDirectory: true)
+        try? FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        MainActor.assumeIsolated {
+            try? renderBlockedShadeSample(shade, output: destination.appendingPathComponent("resize-blocked-width.png"))
+        }
+    }
+    check("a cleared blocked-resize marker removes the shade",
+          BorderProjection.plan(world: blockedWorld(marker: nil)).blockedShades.isEmpty
+            && BorderProjection.plan(world: blockedWorld(marker: .null)).blockedShades.isEmpty)
+    check("a blocked-resize marker never shades outside its own held resize",
+          BorderProjection.plan(world: blockedWorld(marker: blockedMarker, mode: "move")).blockedShades.isEmpty
+            && BorderProjection.plan(world: blockedWorld(marker: .object(["source_window_id": .int(7),
+                "window_ids": .array([.int(2)]), "axis": .string("w")]))).blockedShades.isEmpty
+            && BorderProjection.plan(world: blockedWorld(marker: blockedMarker, blockerSpace: "space:fixture-B")).blockedShades.isEmpty)
     check("move mode never decorates an unmanaged window",
           BorderProjection.plan(world: focusWorld(1, 0, 0, 10, 10, mode: "move", tiled: false))
             .rings.isEmpty)

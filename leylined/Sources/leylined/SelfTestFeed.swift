@@ -1143,6 +1143,8 @@ private func runTargetedEffectHandleRefreshScenarios(test: inout SelfTest) {
 func runTargetedProjectionScenarios(test: inout SelfTest) {
     runProjectionWindowAttributeBatchScenarios(test: &test)
     runSettledFrameRepairScenarios(test: &test)
+    runLateFrameWriteScenarios(test: &test)
+    runSpaceBaselineScenarios(test: &test)
     runTargetedEffectHandleRefreshScenarios(test: &test)
     runAccessibilityNotificationTargetScenarios(test: &test)
     runProjectionInventoryClassificationScenarios(test: &test)

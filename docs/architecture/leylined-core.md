@@ -36,7 +36,7 @@ flowchart LR
 | `CoreWindowSpaceNotifications` | Window-server reports of a window joining or leaving a Space, such as a Mission Control move |
 | `ResidentInput` / routing | One keyboard tap, native claims, sticky modes and independent safety release |
 | `ResidentInputFault*` | Safety-release evidence and the short keyboard-release notice |
-| `ResidentEffector` / AX port | Bounded compound writes (with an app's `AXEnhancedUserInterface` suspended during them) and identity-bound landed verification |
+| `ResidentEffector` / AX port | Bounded compound writes (with an app's `AXEnhancedUserInterface` suspended during them; a setter that times out counts only once a readback shows it applied) and identity-bound landed verification |
 | `CoreRuntimeServices` / `SettingsEvents` | Lifecycle, readiness and settings/border-file changes |
 | `ResidentMaintenance` | Exclusive soft/hard reset epochs with stop acknowledgements |
 | `ResidentInstallation` | Per-user LaunchAgent install, update, removal and service control |

@@ -9,7 +9,9 @@ open. Failed readiness shows red; an intentional global stop or OFF Space shows
 empty windows.
 
 macOS full-screen windows live in separate system Spaces, outside Leyline's
-desktop tiling. Exit full screen to manage that window. If observation remains
+desktop tiling. Exit full screen to manage that window. While one display shows a
+full-screen Space, the other displays keep tiling, and that display's desktop
+layout returns unchanged when you leave full screen. If observation remains
 unavailable after the transition, choose **Restart Leyline** from the menu.
 
 **Hyper** means Command + Control + Option + Shift. If you map Caps Lock to Hyper
@@ -43,8 +45,14 @@ OFF or full-screen Space.
 Enter with Hyper + R, release the modifiers, then press H / J / K / L to move a
 shared boundary by 40 points. Adjacent windows resize together. At a display wall,
 Leyline adjusts the opposite interior boundary. Known application minimum sizes
-limit movement. Escape exits; completed resize steps remain applied. F20 (for
-example, sent by a keyboard remapper) exits move or resize mode immediately.
+limit movement: when a step cannot move, the window whose minimum holds the
+boundary is shaded red for a moment and resize mode stays active. The same
+happens when an application refuses a smaller size: the boundary settles where
+the window stopped and you can keep resizing. A recorded minimum that is too
+large corrects itself once you drag that window smaller by hand: the next resize
+step or layout pass lowers the minimum to the size the window now stands at.
+Escape exits; completed resize steps remain applied. F20 (for example, sent by a keyboard
+remapper) exits move or resize mode immediately.
 
 ## Move
 

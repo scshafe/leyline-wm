@@ -22,3 +22,58 @@ func runSettledFrameRepairScenarios(test: inout SelfTest) {
         && !residentFrameRepairLanded(current: twoPoints, target: target),
         "settled-frame-repair/one-point-app-rounding-has-landed-not-drifted")
 }
+
+/// A frame setter that timed out (-25204) counts as issued only when a readback
+/// shows the written attribute moved; an unmoved window keeps the honest failure.
+func runLateFrameWriteScenarios(test: inout SelfTest) {
+    let before = Frame(x: 1, y: 656, w: 2046, h: 623)
+    test.check(ResidentLateFrameWrite.answered(.size, before: before, observed: Frame(x: 1, y: 656, w: 2046, h: 495)),
+        "late-frame-write/timed-out-size-that-landed-is-answered")
+    test.check(ResidentLateFrameWrite.answered(.size, before: before, observed: Frame(x: 1, y: 656, w: 2046, h: 560)),
+        "late-frame-write/timed-out-size-the-app-clamped-is-answered-for-the-landing-check")
+    test.check(!ResidentLateFrameWrite.answered(.size, before: before, observed: Frame(x: 1, y: 656.25, w: 2046.25, h: 623)),
+        "late-frame-write/unmoved-size-within-half-a-point-is-not-answered")
+    test.check(!ResidentLateFrameWrite.answered(.size, before: before, observed: Frame(x: 1, y: 784, w: 2046, h: 623)),
+        "late-frame-write/a-moved-origin-does-not-answer-a-size-write")
+    test.check(ResidentLateFrameWrite.answered(.position, before: before, observed: Frame(x: 1, y: 784, w: 2046, h: 623))
+        && !ResidentLateFrameWrite.answered(.position, before: before, observed: Frame(x: 1, y: 656, w: 1023, h: 623)),
+        "late-frame-write/position-is-answered-by-origin-only")
+    test.check(ResidentLateFrameWrite.budgetNs <= 300_000_000
+        && UInt64(ResidentLateFrameWrite.pollIntervalMicroseconds) * 1_000 < ResidentLateFrameWrite.budgetNs,
+        "late-frame-write/bounded-poll-budget")
+}
+
+/// A display showing an identified native full-screen Space has an exact non-desktop
+/// context; an unidentified current Space still fails closed.
+func runSpaceBaselineScenarios(test: inout SelfTest) {
+    func entry(_ id: UInt64, _ type: Int, _ uuid: String?) -> [String: Any] {
+        var value: [String: Any] = ["ManagedSpaceID": NSNumber(value: id), "type": type]
+        if let uuid { value["uuid"] = uuid }
+        return value
+    }
+    func row(_ display: String, current: UInt64, _ spaces: [[String: Any]]) -> [String: Any] {
+        ["Display Identifier": display, "Current Space": ["ManagedSpaceID": NSNumber(value: current)], "Spaces": spaces]
+    }
+    let rows = [row("MAIN", current: 1, [entry(1, 0, "D1")]),
+                row("SIDE", current: 4, [entry(2, 0, "D2"), entry(4, 4, "FS"), entry(5, 4, nil)])]
+    guard case .success(let baseline) = ProjectionSpaceBaseline.parse(rows) else {
+        test.check(false, "space-baseline/parses-desktop-and-full-screen-Spaces"); return
+    }
+    test.check(baseline.displays == ["MAIN", "SIDE"] && baseline.desktop.count == 2 && baseline.nonDesktop.count == 1,
+        "space-baseline/parses-desktop-and-full-screen-Spaces")
+    test.check(baseline.currentContext(display: "SIDE", currentSpaceID: 4)
+            == .success(.init(key: "space:uuid:FS", displayId: "SIDE", visible: true, desktop: false))
+        && baseline.currentContext(display: "MAIN", currentSpaceID: 1)
+            == .success(.init(key: "space:uuid:D1", displayId: "MAIN", visible: true)),
+        "space-baseline/full-screen-current-Space-is-an-exact-non-desktop-context")
+    let unknown: Bool
+    if case .failure(let failure) = baseline.currentContext(display: "SIDE", currentSpaceID: 5),
+       failure.code == "independent_current_display_space_unavailable" { unknown = true } else { unknown = false }
+    let foreign: Bool
+    if case .failure = baseline.currentContext(display: "MAIN", currentSpaceID: 4) { foreign = true } else { foreign = false }
+    test.check(unknown && foreign, "space-baseline/unidentified-or-other-display-Space-fails-closed")
+    let duplicate: Bool
+    if case .failure(let failure) = ProjectionSpaceBaseline.parse([row("MAIN", current: 1, [entry(1, 0, "D1"), entry(1, 4, "FS")])]),
+       failure.code == "independent_space_identity_ambiguous" { duplicate = true } else { duplicate = false }
+    test.check(duplicate, "space-baseline/duplicate-Space-id-across-kinds-is-ambiguous")
+}

@@ -1,6 +1,6 @@
 # Core window-manager contract
 
-Leyline 1.0.7 manages eligible tiled windows, borders, move previews and controls
+Leyline 1.0.8 manages eligible tiled windows, borders, move previews and controls
 in one native `leylined` resident. On-demand CLI clients and the independent
 Finder Recovery app do not own layout authority.
 
@@ -19,7 +19,11 @@ target context. Stale completions cannot mutate newer authority or revive a mode
 A complete observed world is required before membership authoring. Missing or
 partial observation is unavailable, never an empty desktop. Only identifiable,
 enabled visible ordinary desktop Spaces receive current layout effects. Inactive
-and OFF partitions retain their saved state without background authoring.
+and OFF partitions retain their saved state without background authoring. A
+display whose current Space is an identified native full-screen Space is an exact,
+never-enabled context: its saved desktop partition stays dormant like an OFF Space
+and the other displays plan independently. A current Space the Space baseline has
+not identified is unavailable for every display until the next Space read.
 
 ## Automatic layout
 
@@ -77,6 +81,13 @@ Resize moves a complete collinear shared boundary by 40 points per admitted nudg
 At a canvas wall it uses the opposite interior face with the same signed direction.
 At most one effect and one accumulated desired-state intent are outstanding. Key-up
 preserves already admitted displacement; Escape retains completed steps.
+A nudge that known minimum sizes stop is a `noop` (`divider_at_constraint`): it authors
+no model state, journal record or effect, and the mode is retained. The published world
+names the windows holding the boundary in `resize_blocked` for 450 ms, and presentation
+shades them from that revision alone. A nudge whose size an application refuses keeps its
+honest `failed` (`minimum_constraint`) result, names the refusing window the same way, and
+does not end the held resize: the mode survives the learned-minimum replan of its own
+partition while membership, Space and display geometry are unchanged.
 
 Move captures a managed source and a useful legal destination context. Cursor,
 swap, single-edge insertion, contiguous-span insertion, commit and cancel share
@@ -113,6 +124,16 @@ observation failures cannot teach a floor. A known-floor self-heal requires actu
 successful writes and later exact-identity observations. At most one bounded
 constraint replan follows the original failure.
 
+A recorded floor is also disproved by observation, downward only. An application
+cannot hold a window below its own minimum, so when every tileable window of an
+application stands more than the learning hysteresis below its recorded floor on
+an axis, and at least one of them is already a member of the visible arrangement,
+a layout pass or a resize action lowers that axis to the largest of those sizes
+and commits it with its plan. A newcomer's opening size, a window without a
+positive frame, a floor past the usable display cap and a held move teach
+nothing. Observation never raises a floor; a size the application later refuses
+raises it again through the proof above.
+
 A window that refuses its tile's shape through a refused identical rewrite,
 staying above the target on one axis and below it on the other (a fixed aspect
 ratio such as the iOS Simulator's device window), fails `fixed_aspect_constraint`
@@ -124,7 +145,9 @@ this evidence.
 
 Keep input receipt, complete observation, pure plan, journaled commit, issued
 setter, verified readback, renderer submission and physically visible change
-separate. Readback does not certify a visible frame; test fixtures do not certify
+separate. A frame setter that returns `-25204` (the AX messaging timeout) is
+issued only if a readback within 300 ms shows the written size or origin moved;
+otherwise it fails as before. Readback does not certify a visible frame; test fixtures do not certify
 physical input or live recovery timing. See [model/layout correspondence](../model-layout-correspondence.md)
 and [responsiveness requirements](event-driven-responsiveness.md).
 

@@ -1,5 +1,26 @@
 # Release notes
 
+## 1.0.8
+
+Changes since 1.0.7:
+
+- Fixed: a full-screen window on one display stopped tiling on every display, and
+  Leyline could stay at "Starting" until the window left full screen. A display
+  showing a full-screen Space now sits out on its own: the other displays keep
+  tiling, and that display's desktop layout returns unchanged when you leave
+  full screen.
+- Fixed: an application that took longer than 100 ms to answer a resize, such as
+  Messages, could stop Leyline at "Recovery needed" even though the window took
+  the new size. Leyline now reads the window back, and a size or position that
+  landed counts as applied.
+- Fixed: an application refusing a resize step ended resize mode. The mode now
+  stays active, and the refusing window is shaded briefly.
+- Fixed: a recorded minimum size that was too large could hold a boundary for
+  good. A layout pass or resize step now lowers a minimum when the application's
+  own tiled window already stands below it.
+- Added: when a resize step cannot move, the window whose minimum size holds the
+  boundary is shaded red with a MIN WIDTH or MIN HEIGHT badge.
+
 ## 1.0.7
 
 Changes since 1.0.6:

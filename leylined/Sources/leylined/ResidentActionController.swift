@@ -133,6 +133,8 @@ final class ResidentActionController: @unchecked Sendable {
         let generation: UInt64
     }
     private var deferredCommands: [DeferredCommand] = []
+    /// Names the latest blocked-resize shade so only its own timer clears it.
+    private var resizeBlockedToken: UInt64 = 0
     /// Whether the controller may plan at all: persistence, geometry and the
     /// observation queue are all sound. Callers hold `lock`.
     private var availableLocked: Bool { persistenceAvailable && geometryAvailable && !observationOverflowed }
@@ -179,6 +181,8 @@ final class ResidentActionController: @unchecked Sendable {
         "world_incomplete", "space_disabled", "active_space_unknown", "active_space_mismatch",
         "observer_generation_mismatch", "topology_revision_mismatch"]
     static let reconciliationRetryLimit = 3
+    /// How long a blocked resize nudge shades the windows whose minimum size stopped it.
+    static let resizeBlockedFlash: DispatchTimeInterval = .milliseconds(450)
     /// Snapshot admission and the planning queue share the feed's input bound.
     private static let observationQueueBound = ProjectionInputFeed.maximumPendingInputs
     private var pendingSnapshots: [CoreCommittedSnapshot] = []
@@ -923,6 +927,18 @@ final class ResidentActionController: @unchecked Sendable {
                 } else { setMinimumStatus("minimum_learning_obsolete") }
                 continue
             }
+            // The application refused a size the held resize asked for: shade it, whether or
+            // not the floor it proved was already known. Published before the commit below
+            // reads its revision.
+            let held = server.worldState.at(path: "model_state.interaction")
+            if clamped, candidate.request.actionID.hasPrefix(ResidentActionIDs.resizeAdjustPrefix),
+               held?.at(path: "mode") == .string("resize"), let source = held?.at(path: "source_window_id")?.intValue {
+                let proofs = candidate.evidence.compactMap { proof in
+                    ResidentMinimumLearning.settledClampAxes(proof).map { (Int64(proof.write.windowID), $0) }
+                }
+                let axis: ResidentMinimumAxis = proofs.contains { $0.1.contains(.width) } ? .width : .height
+                shadeResizeBlocked(source: source, windowIDs: proofs.filter { $0.1.contains(axis) }.compactMap(\.0), axis: axis)
+            }
             let snapshot = server.committedSnapshot
             guard var state = snapshot.world.at(path: "model_state")?.objectValue else { continue }
             let prior = state["minimum_sizes"] ?? .object([:])
@@ -1101,7 +1117,10 @@ final class ResidentActionController: @unchecked Sendable {
                     ?? desired.at(path: "interaction.candidate.candidate_id")) ?? .null,
                 "targets": plan.targets]))
         if plan.reason == "space_partitions_require_reconcile" { requestCheckpointRepair(snapshot) }
-        guard plan.status == .accepted else { finish(requestID: requestID, status: plan.status, reason: plan.reason); return }
+        guard plan.status == .accepted else {
+            flashResizeBlocked(plan, actionID: actionID)
+            finish(requestID: requestID, status: plan.status, reason: plan.reason); return
+        }
         guard let boundState = Self.bindCandidate(plan.state, snapshot: snapshot) else {
             finish(requestID: requestID, status: .refused, reason: "move_candidate_identity_unavailable"); return
         }
@@ -1114,6 +1133,7 @@ final class ResidentActionController: @unchecked Sendable {
         if targets.isEmpty && plan.focusTarget == nil {
             let persistentChanged = plan.state.at(path: "arrangement") != desired.at(path: "arrangement")
                 || plan.state.at(path: "space_partitions") != desired.at(path: "space_partitions")
+                || plan.state.at(path: "minimum_sizes") != desired.at(path: "minimum_sizes")
             if persistentChanged {
                 if effector.snapshot().at(path: "in_flight")?.stringValue != nil {
                     if !deferCommand(actionID: actionID, requestID: requestID, arguments: arguments, receipt: receipt, expectedRevision: expectedRevision) {
@@ -1275,8 +1295,8 @@ final class ResidentActionController: @unchecked Sendable {
                 value["display_id"] = display.at(path: "id")
             }
             if let key = value["space_key"]?.stringValue {
-                value["space_enabled"] = .bool(raw.at(path: "space_activation")?.objectValue?[key]?.boolValue
-                    ?? value["space_enabled"]?.boolValue ?? true)
+                value["space_enabled"] = .bool(ResidentSpaceKind.enabled(context, activation:
+                    raw.at(path: "space_activation")?.objectValue?[key]?.boolValue ?? value["space_enabled"]?.boolValue ?? true))
             }
             return .object(value)
         }
@@ -1333,6 +1353,36 @@ final class ResidentActionController: @unchecked Sendable {
                 desired = server.worldState.at(path: "model_state") ?? .object([:])
             }
             drainDeferredCommands()
+        }
+    }
+
+    /// A nudge stopped by minimum sizes names the windows holding the divider, for a
+    /// brief shade. Presentation only: it authors no model state, journal record or
+    /// effect, and a repeat against the same windows only extends the one shade.
+    private func flashResizeBlocked(_ plan: ResidentPlan, actionID: String) {
+        guard plan.status == .noop, !plan.blockedWindowIDs.isEmpty,
+              actionID.hasPrefix(ResidentActionIDs.resizeAdjustPrefix),
+              let direction = NavDirection(rawValue: String(actionID.dropFirst(ResidentActionIDs.resizeAdjustPrefix.count))),
+              let source = desired.at(path: "interaction.source_window_id")?.intValue else { return }
+        shadeResizeBlocked(source: source, windowIDs: plan.blockedWindowIDs,
+                           axis: direction == .east || direction == .west ? .width : .height)
+    }
+
+    /// Name the windows for the shade and clear the name after the flash interval,
+    /// unless a later shade has replaced it.
+    private func shadeResizeBlocked(source: Int64, windowIDs: [Int64], axis: ResidentMinimumAxis) {
+        guard !windowIDs.isEmpty else { return }
+        let marker = JSONValue.object(["source_window_id": .int(source),
+            "window_ids": .array(windowIDs.sorted().map(JSONValue.int)), "axis": .string(axis.rawValue)])
+        resizeBlockedToken &+= 1
+        let token = resizeBlockedToken
+        if server.worldState.at(path: "resize_blocked") != marker {
+            _ = server.applyWorldDelta(["event": .string("interaction_committed"), "resize_blocked": marker])
+        }
+        queue.asyncAfter(deadline: .now() + Self.resizeBlockedFlash) { [weak self] in
+            guard let self, resizeBlockedToken == token,
+                  server.worldState.at(path: "resize_blocked") != nil, server.worldState.at(path: "resize_blocked") != .null else { return }
+            _ = server.applyWorldDelta(["event": .string("interaction_committed"), "resize_blocked": .null])
         }
     }
 
@@ -1405,19 +1455,25 @@ final class ResidentActionController: @unchecked Sendable {
             ResidentPerformanceTrace.shared.record("verified", fields: trace, timestamp: UInt64(stamp))
         }
         var delta: JSONObject = metadata.merging(["event": .string("action_result"), "last_result": value])
+        // A size an application refused during a held resize is that step's answer, not the
+        // end of the mode: the learned minimum re-fits the divider and the resize continues.
+        let heldResize = status == .failed && action?.hasPrefix(ResidentActionIDs.resizeAdjustPrefix) == true
+            && value.at(path: "reason")?.stringValue == "minimum_constraint"
+            && server.worldState.at(path: "mode") == .string("resize")
+            && server.worldState.at(path: "model_state.interaction.mode") == .string("resize")
         if value.at(path: "effect_kind")?.stringValue == "frame",
            Self.frameResultAssertsMode(status: status, priorInteraction: effect?.priorInteraction,
                                        proposedState: effect?.proposedState) {
             let state = server.worldState.at(path: "model_state") ?? .object([:])
             delta = Self.modelProjection(state: state, event: "action_result").merging(delta)
-            if status == .failed { delta["mode"] = .string("default") }
+            if status == .failed && !heldResize { delta["mode"] = .string("default") }
         }
         _ = server.applyWorldDelta(delta)
         let retainedMoveSelection = ["move.cancel", "move.drop", "move.level.up", "move.level.down"].contains(action ?? "")
             && status == .accepted && server.worldState.at(path: "model_state.interaction.mode") == .string("move")
         let replacementPreview = value.at(path: "reason")?.stringValue == "candidate_replaced_requires_confirmation"
             || (action?.hasPrefix("move.") == true && value.at(path: "reason")?.stringValue == "minimum_constraint")
-        callback?(retainedMoveSelection || replacementPreview ? 3 : status == .accepted ? 0 : status == .noop ? 1 : 4)
+        callback?(retainedMoveSelection || replacementPreview || heldResize ? 3 : status == .accepted ? 0 : status == .noop ? 1 : 4)
         if let reconciled { queue.async { [self] in reconciled(reconciliationProof(value)) } }
         // A reconcile that lost an authority race never applied, and one whose effect a
         // world fence cancelled may have committed a layout no window reached. Either

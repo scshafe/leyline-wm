@@ -55,6 +55,39 @@ public enum Minsize {
         return o.isEmpty ? nil : .object(o)
     }
 
+    /// @canonical minimum_floor_disproof -- an application cannot hold a window below
+    /// its own minimum, so a recorded floor above every size its windows stand at is
+    /// disproved and drops to the largest of those sizes. One window Leyline already
+    /// tiles must be among the evidence: a newcomer's opening size teaches nothing.
+    /// Lower-only and per axis; a later refused size raises the floor through
+    /// `learnMinSizes`. A window without a positive frame withholds its application,
+    /// and a floor past the usable display cap already binds nothing and stays as it is.
+    public static func disprovedFloors(store: JSONValue, observed: [JSONValue], tiled: Set<Int64>, topo: JSONValue?) -> JSONValue {
+        guard var out = store.objectValue, !out.isEmpty else { return store }
+        let caps = usableCaps(topo)
+        var seen: [String: (w: Double, h: Double, framed: Bool, tiled: Bool)] = [:]
+        for window in observed {
+            guard let app = winApp(window), out[app] != nil else { continue }
+            var entry = seen[app] ?? (w: 0, h: 0, framed: true, tiled: false)
+            if let frame = Frame.from(window.objectValue?["frame"]), frame.w.isFinite, frame.h.isFinite, frame.w > 0, frame.h > 0 {
+                entry.w = max(entry.w, frame.w); entry.h = max(entry.h, frame.h)
+            } else { entry.framed = false }
+            if let id = window.objectValue?["window_id"]?.intValue, tiled.contains(id) { entry.tiled = true }
+            seen[app] = entry
+        }
+        var changed = false
+        for (app, sizes) in seen where sizes.framed && sizes.tiled {
+            guard var floor = (capped(out[app], caps) ?? .null).objectValue else { continue }
+            var lowered = false
+            if let w = floor["w"]?.numberValue, sizes.w < w - learnHysteresis { floor["w"] = .number(sizes.w); lowered = true }
+            if let h = floor["h"]?.numberValue, sizes.h < h - learnHysteresis { floor["h"] = .number(sizes.h); lowered = true }
+            guard lowered, var recorded = out[app]?.objectValue else { continue }
+            for axis in ["w", "h"] where floor[axis] != nil { recorded[axis] = floor[axis] }
+            out[app] = .object(recorded); changed = true
+        }
+        return changed ? .object(out) : store
+    }
+
     // stamp_min_sizes_arr — refresh known floors onto each binding and every stack member.
     public static func stampMinSizesArr(arr: JSONValue, store: JSONValue, observed: [JSONValue], topo: JSONValue?) -> JSONValue {
         guard arr.at(path: "segments") != nil, arr.at(path: "segments") != .null,

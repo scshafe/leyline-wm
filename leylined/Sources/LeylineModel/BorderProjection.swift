@@ -85,15 +85,32 @@ public struct BorderInsertionPreview: Equatable, Sendable {
     public var label: String { isAvailable ? "\(arrow) INSERT \(sideLabel)" : "\(arrow) \(sideLabel) WON'T FIT" }
 }
 
+/// A window whose minimum size stopped the held resize, shaded over its observed
+/// frame for as long as the published world names it.
+public struct BorderBlockedShade: Equatable, Sendable {
+    public let windowId: Int64
+    public let frame: Frame
+    /// The size axis at its minimum: "w" or "h".
+    public let axis: String
+
+    public init(windowId: Int64, frame: Frame, axis: String) {
+        self.windowId = windowId; self.frame = frame; self.axis = axis
+    }
+
+    public var label: String { axis == "h" ? "MIN HEIGHT" : "MIN WIDTH" }
+}
+
 public struct BorderPlan: Equatable, Sendable {
     public let rings: [BorderRing]
     public let selectionLines: [BorderSelectionLine]
     public let previewCandidateID: String?
     public let insertionPreview: BorderInsertionPreview?
+    public let blockedShades: [BorderBlockedShade]
     public init(rings: [BorderRing], previewCandidateID: String? = nil,
-                selectionLines: [BorderSelectionLine] = [], insertionPreview: BorderInsertionPreview? = nil) {
+                selectionLines: [BorderSelectionLine] = [], insertionPreview: BorderInsertionPreview? = nil,
+                blockedShades: [BorderBlockedShade] = []) {
         self.rings = rings; self.previewCandidateID = previewCandidateID; self.selectionLines = selectionLines
-        self.insertionPreview = insertionPreview
+        self.insertionPreview = insertionPreview; self.blockedShades = blockedShades
     }
     public static let empty = BorderPlan(rings: [])
 }
@@ -106,7 +123,9 @@ public enum BorderProjection {
     public static func plan(world: JSONValue) -> BorderPlan {
         guard let focus = admittedFocus(world: world) else { return .empty }
         var rings = [BorderRing(windowId: focus.windowID, frame: focus.frame, role: focus.role)]
-        guard let move = moveInteraction(world: world, focus: focus) else { return BorderPlan(rings: rings) }
+        guard let move = moveInteraction(world: world, focus: focus) else {
+            return BorderPlan(rings: rings, blockedShades: blockedShades(world: world, focus: focus))
+        }
         if move.interaction.at(path: "candidate") == nil,
            move.interaction.at(path: "candidate_unavailable_reason") == .string("move_partition_or_min_fit_refused") {
             return unavailableInsertionPlan(world: world, focus: focus, move: move, rings: rings) ?? BorderPlan(rings: rings)
@@ -180,6 +199,27 @@ public enum BorderProjection {
         }
         return AdmittedFocus(window: focus, windowID: wid, spaceKey: spaceKey, frame: frame, role: role,
                              modeOwnsFocus: modeOwnsFocus)
+    }
+
+    /// The windows a blocked resize nudge named, while the same held resize still owns
+    /// this focus. Each must be a live visible member of the focus's Space.
+    private static func blockedShades(world: JSONValue, focus: AdmittedFocus) -> [BorderBlockedShade] {
+        guard focus.role == .resizing, let marker = world.at(path: "resize_blocked"),
+              marker.at(path: "source_window_id")?.intValue == focus.windowID,
+              world.at(path: "model_state.interaction.mode")?.stringValue == "resize",
+              world.at(path: "model_state.interaction.source_window_id")?.intValue == focus.windowID,
+              let axis = marker.at(path: "axis")?.stringValue, axis == "w" || axis == "h" else { return [] }
+        let windows = world.at(path: "windows")?.arrayValue ?? []
+        return (marker.at(path: "window_ids")?.arrayValue ?? []).compactMap(\.intValue).compactMap { id in
+            let matches = windows.filter { $0.at(path: "window_id")?.intValue == id }
+            guard matches.count == 1, let live = matches.first,
+                  live.at(path: "managed")?.boolValue != false, live.at(path: "eligible")?.boolValue == true,
+                  live.at(path: "space_enabled")?.boolValue == true, live.at(path: "space_visible")?.boolValue == true,
+                  live.at(path: "minimized")?.boolValue != true, live.at(path: "destroyed")?.boolValue != true,
+                  live.at(path: "space_key")?.stringValue == focus.spaceKey,
+                  let frame = strictFrame(live.at(path: "frame")) else { return nil }
+            return BorderBlockedShade(windowId: id, frame: frame, axis: axis)
+        }
     }
 
     private struct MoveInteraction {

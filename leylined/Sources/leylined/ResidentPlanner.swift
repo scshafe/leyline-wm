@@ -7,6 +7,8 @@ struct ResidentPlan: Sendable {
     let state: JSONValue
     let targets: JSONValue
     let focusTarget: Int64?
+    /// On a resize nudge that could not move: the windows whose minimum size stopped it.
+    var blockedWindowIDs: [Int64] = []
 }
 
 /// @canonical resident_action_planner -- four retained workflows use native model geometry.
@@ -85,10 +87,21 @@ enum ResidentPlanner {
         guard !normalized.displays.isEmpty, normalized.displays.allSatisfy({ $0.id != nil && $0.usable.w > 0 && $0.usable.h > 0 }) else {
             return refusal("topology_unavailable")
         }
-        let minimums = state.at(path: "minimum_sizes") ?? .object([:])
-        guard Minsize.validStore(minimums) else { return refusal("minimum_store_invalid") }
+        let recordedMinimums = state.at(path: "minimum_sizes") ?? .object([:])
+        guard Minsize.validStore(recordedMinimums) else { return refusal("minimum_store_invalid") }
         let priorArrangement = state.at(path: "arrangement") ?? emptyArrangement
-        let windows = (world.at(path: "windows")?.arrayValue ?? []).map { window -> JSONValue in
+        let observedWindows = world.at(path: "windows")?.arrayValue ?? []
+        // A layout pass or a resize step first drops any floor its application's own
+        // windows stand below; the accepted plan commits the lowered floor with its
+        // layout. A held move plans against the floors its candidate recorded.
+        let minimums: JSONValue
+        if reconcile || actionID.hasPrefix("resize.") {
+            guard let evidence = eligibleWindows(observedWindows, state: state) else { return refusal("fixed_aspect_store_invalid") }
+            minimums = Minsize.disprovedFloors(store: recordedMinimums, observed: evidence,
+                tiled: Set(Arrangement.memberWindows(priorArrangement).compactMap { $0.at(path: "window_id")?.intValue }),
+                topo: topology)
+        } else { minimums = recordedMinimums }
+        let windows = observedWindows.map { window -> JSONValue in
             var object = window.objectValue ?? [:]
             if let minimum = Minsize.minimumForWindow(window, store: minimums, topo: topology) { object["min_size"] = minimum }
             return .object(object)
@@ -145,6 +158,7 @@ enum ResidentPlanner {
             windows: windows, eligible: eligible, focus: focus, partitions: partitions,
             arrangement: Arrangement.bridgeArrangementNative(store: stamped, topo: topology),
             draft: state.objectValue ?? [:])
+        if minimums != recordedMinimums { context.draft["minimum_sizes"] = minimums }
 
         if reconcile { return context.reconcilePlan() }
         if actionID == "window.select" { return context.selectPlan() }
@@ -362,7 +376,10 @@ enum ResidentPlanner {
             guard amount == 40 else { return refusal("invalid_resize_step") }
             guard let resized = resize(arrangement: arrangement, topology: topology, sourceID: sourceID,
                                         direction: direction, step: amount) else { return refusal("resize_partition_or_min_fit_refused") }
-            return resized == arrangement ? noop("divider_at_constraint") : accepted(resized)
+            guard resized == arrangement else { return accepted(resized) }
+            var held = noop("divider_at_constraint")
+            held.blockedWindowIDs = resizeBlockers(arrangement: arrangement, topology: topology, sourceID: sourceID, direction: direction)
+            return held
         }
 
         /// Publish a selection (and its candidate when one fits) as the held move's
@@ -510,7 +527,10 @@ enum ResidentPlanner {
         "segments": .array([]), "bindings": .object([:]), "off_top": .array([])])
 
     /// Reconcile may change unrelated visible Spaces without changing a held mode's participants.
-    /// Whole referenced partition equality protects the collinear resize group as well as staged spans.
+    /// Whole referenced partition equality protects a move's staged spans and candidate. A held
+    /// resize stages nothing against the cuts: it survives a re-fit of its own partition (a
+    /// learned minimum moving a divider back) while membership, Space and display are unchanged
+    /// and its window still tops a tile.
     private static func retainedInteraction(state: JSONValue, newState: JSONValue, checkpoint: JSONValue?, world: JSONValue) -> JSONValue? {
         guard var interaction = state.at(path: "interaction")?.objectValue,
               let mode = interaction["mode"]?.stringValue, mode != "default",
@@ -526,6 +546,9 @@ enum ResidentPlanner {
         let references = Set([sourceID, cursorID] + (interaction["span_window_ids"]?.arrayValue ?? []).compactMap(\.intValue))
         let cells = Arrangement.allocatedCells(state.at(path: "arrangement") ?? emptyArrangement,
             topo: world.at(path: "topology") ?? .object([:]))
+        let refitResize = mode == "resize" && newState.at(path: "arrangement").map {
+            Arrangement.allocatedCells($0, topo: world.at(path: "topology") ?? .object([:])).topped(by: sourceID) != nil
+        } == true
         for id in references {
             guard let cell = cells.containing(id) else { return nil }
             let display = String(cell.displayID)
@@ -538,7 +561,7 @@ enum ResidentPlanner {
                   oldPart.at(path: "observer_epoch") == newPart.at(path: "observer_epoch"),
                   oldPart.at(path: "space_uuid") == newPart.at(path: "space_uuid"),
                   oldPart.at(path: "display_geometry") == newPart.at(path: "display_geometry"),
-                  oldPart.at(path: "arrangement") == newPart.at(path: "arrangement"),
+                  refitResize || oldPart.at(path: "arrangement") == newPart.at(path: "arrangement"),
                   let identities = oldPart.at(path: "window_identities")?.objectValue,
                   identities[String(id)] != nil,
                   oldPart.at(path: "window_identities") == newPart.at(path: "window_identities") else { return nil }

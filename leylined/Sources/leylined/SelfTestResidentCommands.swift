@@ -495,6 +495,66 @@ func runResidentCommandsSelfTest() -> Int32 {
             && offSpace.port.issued.isEmpty,
             "resident-commands/focus-on-an-OFF-space-keeps-its-chords-and-refuses-navigation")
 
+        // A nudge the neighbour's known minimum stops: nothing moves, the mode holds,
+        // and the world names the blocking window for one brief shade.
+        var floored = fixture.objectValue!
+        var flooredWorld = floored["world"]!.objectValue!
+        flooredWorld["windows"] = .array(flooredWorld["windows"]!.arrayValue!.map { window in
+            guard window.at(path: "window_id") == .int(2), var object = window.objectValue else { return window }
+            object["app"] = .string("fixture-floor"); return .object(object)
+        })
+        floored["world"] = .object(flooredWorld)
+        let flooredTopology = ResidentCommandsRig.fixtureTopology(displays: flooredWorld["topology"]?.arrayValue ?? [],
+            gap: fixture.at(path: "gap")!, outerGap: fixture.at(path: "outer_gap")!)
+        let blockedResize = try ResidentCommandsRig(fixture: .object(floored), checkpoint: .object([
+            "arrangement": Arrangement.bridgeArrangementNative(store: fixture.at(path: "store")!, topo: flooredTopology),
+            "minimum_sizes": .object(["fixture-floor": .object(["w": .int(596)])])]))
+        _ = blockedResize.act("resize.start", id: "blocked-start"); _ = blockedResize.result("blocked-start")
+        _ = blockedResize.act("resize.adjust.east", id: "blocked-east")
+        let blockedResult = blockedResize.result("blocked-east")
+        let blockedMarker = blockedResize.server.worldState.at(path: "resize_blocked")
+        let shadedRevision = blockedResize.server.currentRevision
+        _ = blockedResize.act("resize.adjust.east", id: "blocked-east-repeat"); _ = blockedResize.result("blocked-east-repeat")
+        test.check(blockedResult?.at(path: "status")?.stringValue == "noop"
+            && blockedResult?.at(path: "reason")?.stringValue == "divider_at_constraint"
+            && blockedMarker == .object(["source_window_id": .int(1), "window_ids": .array([.int(2)]), "axis": .string("w")])
+            && blockedResize.server.worldState.at(path: "mode")?.stringValue == "resize"
+            && blockedResize.server.worldState.at(path: "model_state.interaction.mode")?.stringValue == "resize"
+            && blockedResize.port.issued.isEmpty,
+            "resident-commands/blocked-resize-nudge-shades-the-minimum-holder-and-keeps-the-mode")
+        test.check(blockedResize.server.currentRevision == shadedRevision + 1,
+            "resident-commands/repeated-blocked-nudge-publishes-no-second-shade")
+        let shadeDeadline = DispatchTime.now() + .seconds(3)
+        while blockedResize.server.worldState.at(path: "resize_blocked") != .null, DispatchTime.now() < shadeDeadline { usleep(20_000) }
+        test.check(blockedResize.server.worldState.at(path: "resize_blocked") == .null
+            && blockedResize.server.worldState.at(path: "mode")?.stringValue == "resize",
+            "resident-commands/blocked-resize-shade-clears-itself-without-leaving-the-mode")
+
+        // The same floor with its window drawn narrower by hand: the window stands
+        // below the recorded minimum, so the floor drops to that size and the nudge moves.
+        flooredWorld["windows"] = .array(flooredWorld["windows"]!.arrayValue!.map { window in
+            guard window.at(path: "window_id") == .int(2), var object = window.objectValue else { return window }
+            object["frame"] = Frame(x: 604, y: 30, w: 500, h: 770).json; return .object(object)
+        })
+        floored["world"] = .object(flooredWorld)
+        let disproved = try ResidentCommandsRig(fixture: .object(floored), checkpoint: .object([
+            "arrangement": Arrangement.bridgeArrangementNative(store: fixture.at(path: "store")!, topo: flooredTopology),
+            "minimum_sizes": .object(["fixture-floor": .object(["w": .int(596)]), "fixture-absent": .object(["w": .int(300)])])]))
+        test.check(disproved.server.worldState.at(path: "model_state.minimum_sizes.fixture-floor.w")?.numberValue == 500,
+            "resident-commands/a-layout-pass-records-the-lowered-floor-with-its-own-commit")
+        _ = disproved.act("resize.start", id: "disproved-start"); _ = disproved.result("disproved-start")
+        _ = disproved.act("resize.adjust.east", id: "disproved-east")
+        let disprovedResult = disproved.result("disproved-east")
+        let disprovedState = disproved.server.worldState.at(path: "model_state") ?? .null
+        test.check(disprovedResult?.at(path: "status")?.stringValue == "accepted"
+            && disprovedState.at(path: "minimum_sizes") == .object(["fixture-floor": .object(["w": .int(500)]),
+                                                                     "fixture-absent": .object(["w": .int(300)])])
+            && Arrangement.arrangementTargetsRec(bridge: disprovedState.at(path: "arrangement") ?? .null, topo: flooredTopology)
+                .at(path: "2.frame.w")?.numberValue == 556
+            && disproved.server.worldState.at(path: "resize_blocked") == nil
+            && disproved.server.worldState.at(path: "mode")?.stringValue == "resize",
+            "resident-commands/a-window-standing-below-its-recorded-minimum-lowers-the-floor-and-frees-the-nudge")
+
         let resize = try ResidentCommandsRig(fixture: fixture)
         _ = resize.act("resize.start", id: "resize-start"); _ = resize.result("resize-start")
         resize.port.hold(true)
@@ -2081,6 +2141,8 @@ private func runResidentProductCompletionScenarios(fixture sourceFixture: JSONVa
             clamp.port.hold(false); clamp.port.release(request.requestID)
             let failed = clamp.result("clamped-original")
             let learned = wait { clamp.server.worldState.at(path: "model_state.minimum_sizes")?.objectValue?[product.requiredString("minimum_application")]?.at(path: axis)?.numberValue == floor }
+            let shadedRefusal = !manual && clamp.server.worldState.at(path: "resize_blocked.window_ids") == .array([.int(clampID)])
+                && clamp.server.worldState.at(path: "resize_blocked.axis") == .string(axis)
             test.check(learned && failed?.at(path: "status")?.stringValue == "failed"
                 && failed?.at(path: "reason")?.stringValue == "minimum_constraint" && failed?.at(path: "verified_nanos") == .null,
                 "product/confirmed-clamp-journals-exact-current-floor-and-preserves-honest-original-result-\(manual)")
@@ -2110,6 +2172,17 @@ private func runResidentProductCompletionScenarios(fixture sourceFixture: JSONVa
                 }
                 test.check(boundedReplan,
                     "product/automatic-clamp-uses-one-bounded-replan-and-never-rewrites-original-failed-result")
+                // The refused size is that step's answer, not the end of the held resize.
+                let heldResize = clamp.server.worldState.at(path: "mode") == .string("resize")
+                    && clamp.server.worldState.at(path: "model_state.interaction.mode") == .string("resize")
+                    && clamp.server.worldState.at(path: "model_state.interaction.source_window_id")
+                        == request.priorInteraction?.at(path: "source_window_id")
+                test.check(shadedRefusal && heldResize,
+                    "product/refused-resize-size-shades-its-window-and-keeps-the-held-resize")
+                _ = clamp.act("resize.adjust.west", id: "clamped-continue")
+                test.check(clamp.result("clamped-continue")?.at(path: "status")?.stringValue == "accepted"
+                    && clamp.server.worldState.at(path: "mode") == .string("resize"),
+                    "product/held-resize-keeps-nudging-after-a-refused-size")
             }
         }
     } catch { test.check(false, "product/native-integration-fixture: \(error)") }

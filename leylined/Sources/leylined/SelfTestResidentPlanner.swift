@@ -570,6 +570,9 @@ private func runMinimumOverlapScenarios(tests: inout SelfTest) {
                 "minimum-overlap/resize-may-reduce-overhang-of-the-overlapping-window")
             tests.check(ResidentPlanner.resize(arrangement: resolved, topology: topology, sourceID: 1, direction: .east, step: 40) == resolved,
                 "minimum-overlap/resize-never-increases-overhang")
+            tests.check(ResidentPlanner.resizeBlockers(arrangement: resolved, topology: topology, sourceID: 1, direction: .east) == [2]
+                && ResidentPlanner.resizeBlockers(arrangement: resolved, topology: topology, sourceID: 1, direction: .west).isEmpty,
+                "minimum-overlap/blocked-resize-names-the-window-whose-minimum-holds-the-divider")
             let lowered = Minsize.stampMinSizesArr(arr: resolved, store: .object(["fixture-2": .object(["w": .int(400)])]),
                 observed: [.object(["window_id": .int(2), "app": .string("fixture-2")])], topo: topology)
             let withdrawn = Arrangement.resolvingAutomaticOverload(store: Arrangement.bridgeArrangementNative(store: lowered, topo: topology),

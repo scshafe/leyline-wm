@@ -45,17 +45,30 @@ private enum BorderInsertionPreviewStyle {
     static let badgeRadius: CGFloat = 8
 }
 
-/// Click-through drawing within the exact source destination supplied by the
-/// immutable plan. Label fitting affects typography only, never tile geometry.
+/// Click-through drawing within the exact frame supplied by the immutable plan:
+/// an insertion destination or a window a resize could not shrink. Label fitting
+/// affects typography only, never tile geometry.
 @MainActor
-private final class BorderInsertionPreviewView: NSView {
-    var preview: BorderInsertionPreview?
+private final class BorderShadeView: NSView {
+    /// Badge texts, widest first; the first that fits is drawn.
+    var labels: [String] = []
+    var tinted = true
     var color: NSColor = .systemBlue
     var cornerRadius: CGFloat = 12
 
+    func show(_ preview: BorderInsertionPreview) {
+        labels = [preview.label, preview.isAvailable ? "\(preview.arrow) \(preview.sideLabel)" : "\(preview.arrow) NO FIT", preview.arrow]
+        tinted = preview.isAvailable
+    }
+
+    func show(_ shade: BorderBlockedShade) {
+        labels = [shade.label, "MIN"]
+        tinted = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        guard let preview else { return }
-        if preview.isAvailable {
+        guard let shortest = labels.last else { return }
+        if tinted {
             color.withAlphaComponent(BorderInsertionPreviewStyle.tintAlpha).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius).fill()
         }
@@ -65,11 +78,8 @@ private final class BorderInsertionPreviewView: NSView {
         let fontSize = min(BorderInsertionPreviewStyle.fontSize, max(6, available.height - BorderInsertionPreviewStyle.paddingY * 2))
         let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
-        let choices = preview.isAvailable
-            ? [preview.label, "\(preview.arrow) \(preview.sideLabel)", preview.arrow]
-            : [preview.label, "\(preview.arrow) NO FIT", preview.arrow]
-        let label = choices.first { ($0 as NSString).size(withAttributes: attributes).width
-            + BorderInsertionPreviewStyle.paddingX * 2 <= available.width } ?? preview.arrow
+        let label = labels.first { ($0 as NSString).size(withAttributes: attributes).width
+            + BorderInsertionPreviewStyle.paddingX * 2 <= available.width } ?? shortest
         let size = (label as NSString).size(withAttributes: attributes)
         let badge = NSRect(x: bounds.midX - min(available.width, size.width + BorderInsertionPreviewStyle.paddingX * 2) / 2,
             y: bounds.midY - min(available.height, size.height + BorderInsertionPreviewStyle.paddingY * 2) / 2,
@@ -177,7 +187,8 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let decorationCount = plan.rings.count + plan.selectionLines.count + (plan.insertionPreview == nil ? 0 : 1)
+        let shadeBase = plan.rings.count + plan.selectionLines.count
+        let decorationCount = shadeBase + (plan.insertionPreview == nil ? 0 : 1) + plan.blockedShades.count
         while panels.count < decorationCount { panels.append(Self.makePanel()) }
 
         for (index, ring) in plan.rings.enumerated() {
@@ -228,26 +239,35 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
             layer.lineCap = .round
             show(panel, reshow: reshow)
         }
-        if let preview = plan.insertionPreview {
-            let panel = panels[plan.rings.count + plan.selectionLines.count]
+        /// The shade view redraws itself; it is raised on every render.
+        func shade(_ panel: NSPanel, over cg: Frame, color: NSColor, configure: (BorderShadeView) -> Void) {
             _ = beginPresentation(panel)
-            let frame = NSRect(x: preview.frame.x, y: screenHeight - preview.frame.y - preview.frame.h,
-                width: preview.frame.w, height: preview.frame.h)
+            let frame = NSRect(x: cg.x, y: screenHeight - cg.y - cg.h, width: cg.w, height: cg.h)
             if panel.frame != frame { panel.setFrame(frame, display: true) }
-            let view: BorderInsertionPreviewView
-            if let existing = panel.contentView as? BorderInsertionPreviewView { view = existing }
+            let view: BorderShadeView
+            if let existing = panel.contentView as? BorderShadeView { view = existing }
             else {
-                view = BorderInsertionPreviewView(frame: NSRect(origin: .zero, size: frame.size))
+                view = BorderShadeView(frame: NSRect(origin: .zero, size: frame.size))
                 view.autoresizingMask = [.width, .height]
                 view.setAccessibilityElement(false)
                 panel.contentView = view
             }
-            view.preview = preview
-            view.color = preview.isAvailable ? Self.nsColor(hex: BorderPalette.color(.moved, store: store)) : .systemRed
+            configure(view)
+            view.color = color
             view.cornerRadius = radius
             view.needsDisplay = true
-            // The preview view redraws itself; it is raised on every render.
             show(panel, reshow: true)
+        }
+        if let preview = plan.insertionPreview {
+            shade(panels[shadeBase], over: preview.frame,
+                  color: preview.isAvailable ? Self.nsColor(hex: BorderPalette.color(.moved, store: store)) : .systemRed) {
+                $0.show(preview)
+            }
+        }
+        for (index, blocked) in plan.blockedShades.enumerated() {
+            shade(panels[shadeBase + (plan.insertionPreview == nil ? 0 : 1) + index], over: blocked.frame, color: .systemRed) {
+                $0.show(blocked)
+            }
         }
         for index in decorationCount..<panels.count
             where panels[index].alphaValue != 0 {
@@ -290,7 +310,7 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
     /// `fresh` replaces the view even when it is already a shape view, so nothing
     /// the old layer last drew can be shown again.
     private static func shapeLayer(for panel: NSPanel, fresh: Bool = false) -> CAShapeLayer {
-        if fresh || panel.contentView is BorderInsertionPreviewView || !(panel.contentView?.layer is CAShapeLayer) {
+        if fresh || panel.contentView is BorderShadeView || !(panel.contentView?.layer is CAShapeLayer) {
             panel.contentView = makeShapeView(frame: NSRect(origin: .zero, size: panel.frame.size))
         }
         return panel.contentView!.layer as! CAShapeLayer
@@ -320,12 +340,12 @@ private final class AppKitBorderRenderSurface: BorderRenderSurface {
 }
 
 #if LEYLINE_BUILD_TESTS
-/// Render the actual insertion view offscreen for visual QA, without opening
+/// Render the actual shade view offscreen for visual QA, without opening
 /// panels or reading the desktop. The caller supplies fixture-owned geometry.
 @MainActor
-func renderInsertionPreviewSample(_ preview: BorderInsertionPreview, output: URL) throws {
+private func renderShadeSample(frame: Frame, color: NSColor, output: URL, configure: (BorderShadeView) -> Void) throws {
     guard let representation = NSBitmapImageRep(bitmapDataPlanes: nil,
-        pixelsWide: Int(preview.frame.w.rounded(.up)), pixelsHigh: Int(preview.frame.h.rounded(.up)),
+        pixelsWide: Int(frame.w.rounded(.up)), pixelsHigh: Int(frame.h.rounded(.up)),
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
         let context = NSGraphicsContext(bitmapImageRep: representation) else {
@@ -334,17 +354,29 @@ func renderInsertionPreviewSample(_ preview: BorderInsertionPreview, output: URL
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
     NSGraphicsContext.current = context
-    let bounds = NSRect(x: 0, y: 0, width: preview.frame.w, height: preview.frame.h)
+    let bounds = NSRect(x: 0, y: 0, width: frame.w, height: frame.h)
     NSColor(calibratedWhite: 0.12, alpha: 1).setFill()
     bounds.fill()
-    let view = BorderInsertionPreviewView(frame: bounds)
-    view.preview = preview
-    view.color = preview.isAvailable ? NSColor(srgbRed: 41 / 255, green: 98 / 255, blue: 1, alpha: 1) : .systemRed
+    let view = BorderShadeView(frame: bounds)
+    configure(view)
+    view.color = color
     view.draw(view.bounds)
     guard let png = representation.representation(using: .png, properties: [:]) else {
         throw CocoaError(.fileWriteUnknown)
     }
     try png.write(to: output)
+}
+
+@MainActor
+func renderInsertionPreviewSample(_ preview: BorderInsertionPreview, output: URL) throws {
+    try renderShadeSample(frame: preview.frame,
+        color: preview.isAvailable ? NSColor(srgbRed: 41 / 255, green: 98 / 255, blue: 1, alpha: 1) : .systemRed,
+        output: output) { $0.show(preview) }
+}
+
+@MainActor
+func renderBlockedShadeSample(_ shade: BorderBlockedShade, output: URL) throws {
+    try renderShadeSample(frame: shade.frame, color: .systemRed, output: output) { $0.show(shade) }
 }
 #endif
 
@@ -432,6 +464,8 @@ final class BorderRenderer {
                 "insertion_preview": plan.insertionPreview.map { .object(["window_id": .int($0.windowId),
                     "frame": $0.frame.json, "side": .string($0.side.rawValue), "label": .string($0.label),
                     "available": .bool($0.isAvailable)]) } ?? .null,
+                "blocked_shades": .array(plan.blockedShades.map { .object(["window_id": .int($0.windowId),
+                    "frame": $0.frame.json, "label": .string($0.label)]) }),
                 "window_ids": .array(Set(plan.rings.map(\.windowId)).sorted().map(JSONValue.int)),
                 "decorations": .array(plan.rings.map { .object(["window_id": .int($0.windowId),
                     "frame": $0.frame.json, "role": .string($0.role.rawValue), "stroke": .string($0.stroke.rawValue)]) }),

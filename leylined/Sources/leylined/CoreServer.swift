@@ -349,14 +349,16 @@ final class CoreServer: @unchecked Sendable {
                 })
             }
             if let activation = s["space_activation"]?.objectValue {
-                if var context = s["active_context"]?.objectValue, let key = context["space_key"]?.stringValue {
-                    context["space_enabled"] = .bool(activation[key]?.boolValue ?? true)
+                if let active = s["active_context"], var context = active.objectValue, let key = context["space_key"]?.stringValue {
+                    context["space_enabled"] = .bool(ResidentSpaceKind.enabled(active, activation: activation[key]?.boolValue ?? true))
                     s["active_context"] = .object(context)
                 }
                 if let contexts = s["space_contexts"]?.arrayValue {
                     s["space_contexts"] = .array(contexts.map { context in
                         var value = context.objectValue ?? [:]
-                        if let key = value["space_key"]?.stringValue { value["space_enabled"] = .bool(activation[key]?.boolValue ?? true) }
+                        if let key = value["space_key"]?.stringValue {
+                            value["space_enabled"] = .bool(ResidentSpaceKind.enabled(context, activation: activation[key]?.boolValue ?? true))
+                        }
                         return .object(value)
                     })
                 }

@@ -62,6 +62,28 @@ func residentFrameRepairLanded(current: Frame, target: Frame) -> Bool {
     Geometry.frameEq(current, target, tol: ResidentEffector.landedTolerance)
 }
 
+/// A frame write that outlives the AX messaging timeout returns -25204
+/// (kAXErrorCannotComplete) even when the application applies it afterwards: a
+/// Catalyst app such as Messages can take longer than the 100 ms budget to lay
+/// out a new size. Only a readback separates that late answer from a refusal.
+enum ResidentLateFrameWrite {
+    enum Attribute: String { case size, position }
+    static let pollIntervalMicroseconds: useconds_t = 25_000
+    /// How long a timed-out write may take to show in a readback.
+    static let budgetNs: UInt64 = 300_000_000
+
+    /// The application answered when the written attribute moved from its value
+    /// before the write. Where it stopped (target, clamp) is for the ordinary
+    /// readback and landing checks to judge, exactly as after a prompt answer.
+    static func answered(_ attribute: Attribute, before: Frame, observed: Frame) -> Bool {
+        let tolerance = ResidentEffector.unchangedTolerance
+        switch attribute {
+        case .size: return abs(observed.w - before.w) > tolerance || abs(observed.h - before.h) > tolerance
+        case .position: return abs(observed.x - before.x) > tolerance || abs(observed.y - before.y) > tolerance
+        }
+    }
+}
+
 /// The sole live setter adapter. One worker and one pending launch bound IO
 /// across cancellation; every write rechecks the canonical lifetime/authority.
 final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
@@ -343,16 +365,38 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                 }
                 guard authorizedGeneration(launch) != nil else { fail("effect_observation_generation_unavailable"); return }
                 var positionIssued = false
+                // After -25204, poll for the application's late answer. True (with
+                // `current` holding the answering readback) when the written attribute moved.
+                func answeredLate(_ attribute: ResidentLateFrameWrite.Attribute, before: Frame) -> Bool {
+                    let deadline = DispatchTime.now().uptimeNanoseconds + ResidentLateFrameWrite.budgetNs
+                    while DispatchTime.now().uptimeNanoseconds < deadline {
+                        usleep(ResidentLateFrameWrite.pollIntervalMicroseconds)
+                        guard authorizedGeneration(launch) != nil,
+                              case .success(let observed) = read(launch, windowID: windowID) else { return false }
+                        if ResidentLateFrameWrite.answered(attribute, before: before, observed: observed.observation.frame) {
+                            current = observed
+                            return true
+                        }
+                    }
+                    return false
+                }
                 func issuePosition() -> String? {
                     guard authorizedGeneration(launch) != nil else { return "effect_invalidated_between_frame_writes" }
                     guard let identity = liveProjectionAXWindowIdentity(current.handle.element),
                           identity.windowId == CGWindowID(handle.windowId), identity.pid == handle.pid else {
                         return "effect_identity_invalidated"
                     }
-                    let issueStamp = DispatchTime.now().uptimeNanoseconds
+                    let issueStamp = DispatchTime.now().uptimeNanoseconds, positionBefore = current.observation.frame
                     let error = AXUIElementSetAttributeValue(current.handle.element, kAXPositionAttribute as CFString, positionValue)
-                    guard error == .success else { return "ax_position_issue_failed:\(error.rawValue):window=\(id)" }
-                    recordAXWrite(launch, windowID: id, operation: "set_position", timestamp: issueStamp)
+                    if error == .success {
+                        recordAXWrite(launch, windowID: id, operation: "set_position", timestamp: issueStamp)
+                    } else {
+                        guard error == .cannotComplete, answeredLate(.position, before: positionBefore) else {
+                            return "ax_position_issue_failed:\(error.rawValue):window=\(id)"
+                        }
+                        recordAXWrite(launch, windowID: id, operation: "set_position", timestamp: issueStamp,
+                                      boundary: "late_answer_readback")
+                    }
                     positionIssued = true
                     // Read the moved rectangle before sizing: a growth
                     // using the old origin can be clamped at display edges.
@@ -368,10 +412,17 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
                           identity.windowId == CGWindowID(handle.windowId), identity.pid == handle.pid else {
                         return "effect_identity_invalidated"
                     }
-                    let issueStamp = DispatchTime.now().uptimeNanoseconds
+                    let issueStamp = DispatchTime.now().uptimeNanoseconds, sizeBefore = current.observation.frame
                     let sizeError = AXUIElementSetAttributeValue(current.handle.element, kAXSizeAttribute as CFString, sizeValue)
-                    guard sizeError == .success else { return "ax_size_issue_failed:\(sizeError.rawValue):window=\(id)" }
-                    recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp)
+                    if sizeError == .success {
+                        recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp)
+                    } else {
+                        guard sizeError == .cannotComplete, answeredLate(.size, before: sizeBefore) else {
+                            return "ax_size_issue_failed:\(sizeError.rawValue):window=\(id)"
+                        }
+                        recordAXWrite(launch, windowID: id, operation: "set_size", timestamp: issueStamp,
+                                      boundary: "late_answer_readback")
+                    }
                     if let generation = authorizedGeneration(launch),
                        let lifetime = request.windowGenerations[id], lifetime > 0,
                        let space = request.windowSpaceKeys[id], let display = request.windowDisplayIDs[id],
@@ -487,11 +538,14 @@ final class ResidentAXPort: ResidentMinimumEvidencePort, @unchecked Sendable {
         return confirmFocus(launch, windowID: handle.windowId)
     }
 
-    private func recordAXWrite(_ launch: Launch, windowID: String, operation: String, timestamp: UInt64) {
+    /// `late_answer_readback`: the setter timed out (-25204) and a readback then
+    /// showed the application applying it.
+    private func recordAXWrite(_ launch: Launch, windowID: String, operation: String, timestamp: UInt64,
+                               boundary: String = "successful_actual_ax_call") {
         let request = launch.request
         ResidentPerformanceTrace.shared.record("ax_write_issued", fields: ["request_id": .string(request.requestID),
             "action_id": .string(request.actionID), "operation": .string(operation),
-            "boundary": .string("successful_actual_ax_call"), "window_id": .string(windowID),
+            "boundary": .string(boundary), "window_id": .string(windowID),
             "pid": request.windowPids[windowID].map(JSONValue.int) ?? .null,
             "window_generation": request.windowGenerations[windowID].map { .int(Int64(clamping: $0)) } ?? .null,
             "observer_epoch": request.observerEpoch.map(JSONValue.string) ?? .null,

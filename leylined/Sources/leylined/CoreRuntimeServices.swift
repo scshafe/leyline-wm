@@ -488,10 +488,12 @@ final class CoreRuntimeServices: @unchecked Sendable {
                 || ResidentActionController.reconciliationScope(baseline) == ResidentActionController.reconciliationScope(current))
     }
 
-    /// A display whose current Space is native full-screen (or another non-desktop
-    /// Space) has no desktop context, so planning refuses. That is a place the
-    /// operator is, not a fault: startup keeps waiting, and the next Space-switch
-    /// sweep with a complete world re-runs it instead of parking "Recovery needed".
+    /// A display whose current Space the baseline has not identified yet (a native
+    /// full-screen Space created since the last Space read) has no context, so
+    /// planning refuses. That is a place the operator is, not a fault: startup keeps
+    /// waiting, and the next Space-switch sweep with a complete world re-runs it
+    /// instead of parking "Recovery needed". An identified full-screen Space is an
+    /// exact context that tiles nothing, and the other displays start normally.
     static let startupDesktopSpaceAwaitReasons: Set<String> = [
         "space_contexts_unavailable", "space_contexts_ambiguous_or_incomplete"]
 
